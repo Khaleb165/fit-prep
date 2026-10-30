@@ -1,12 +1,11 @@
 import 'dart:convert';
 
-import 'package:awesome_dio_interceptor/awesome_dio_interceptor.dart';
 import 'package:dio/dio.dart';
-import 'package:flutter/material.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
 
 import 'dio_exceptions.dart';
 import 'interceptor/token_interceptor.dart';
+import '../../offline/hive.dart';
 
 class DioClient {
   static final DioClient _instance = DioClient.internal();
@@ -36,7 +35,6 @@ class DioClient {
     final tokenInterceptor = TokenInterceptor(_dio);
 
     _dio.interceptors.addAll([
-      AwesomeDioInterceptor(logger: print),
       tokenInterceptor,
     ]);
     _isInitialized = true;
@@ -46,6 +44,19 @@ class DioClient {
     if (!_isInitialized) {
       await initDioClient();
     }
+  }
+
+  // Preserve typed errors and session identity for durable plan operations.
+  Future<dynamic> planRequest(String method, String path,
+      {Object? data}) async {
+    final revision = HiveStorage.instance.sessionRevision.value;
+    await _ensureInitialized();
+    final response = await _dio.request<dynamic>(
+      path,
+      data: data,
+      options: Options(method: method, extra: {'session_revision': revision}),
+    );
+    return response.data;
   }
 
   // get endpoint
@@ -69,7 +80,6 @@ class DioClient {
 
     try {
       await _ensureInitialized();
-      debugPrint("Body: $data");
       Options options = Options(headers: headers);
 
       // Make the POST request with optional headers
@@ -77,11 +87,6 @@ class DioClient {
 
       return response.data;
     } on DioException catch (e) {
-      debugPrint("Error Message: ${e.message}");
-      if (e.response != null) {
-        debugPrint("Error Response Data: ${e.response?.data}");
-        debugPrint("Error Response Headers: ${e.response?.headers}");
-      }
       final errorMessage = DioExceptions.fromDioError(e).toString();
       throw (errorMessage);
     }
@@ -104,11 +109,6 @@ class DioClient {
       );
       return response.data;
     } on DioException catch (e) {
-      debugPrint("Error Message: ${e.message}");
-      if (e.response != null) {
-        debugPrint("Error Response Data: ${e.response?.data}");
-        debugPrint("Error Response Headers: ${e.response?.headers}");
-      }
       final errorMessage = DioExceptions.fromDioError(e).toString();
       throw (errorMessage);
     }
@@ -123,11 +123,6 @@ class DioClient {
       final response = await _dio.delete(endpoint, options: options);
       return response.data;
     } on DioException catch (e) {
-      debugPrint("Error Message: ${e.message}");
-      if (e.response != null) {
-        debugPrint("Error Response Data: ${e.response?.data}");
-        debugPrint("Error Response Headers: ${e.response?.headers}");
-      }
       final errorMessage = DioExceptions.fromDioError(e).toString();
       throw (errorMessage);
     }
