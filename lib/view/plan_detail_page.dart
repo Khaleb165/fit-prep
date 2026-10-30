@@ -157,8 +157,8 @@ class PlanDetailPage extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     ScreenSize().init(context);
-    final WorkoutPlan? currentPlan =
-        context.watch<PlanProvider>().getPlanById(plan.id);
+    final provider = context.watch<PlanProvider>();
+    final WorkoutPlan? currentPlan = provider.getPlanById(plan.id);
 
     if (currentPlan == null) {
       return Scaffold(
@@ -202,6 +202,15 @@ class PlanDetailPage extends StatelessWidget {
                   onTap: () => _showReminderDialog(context, currentPlan),
                 ),
                 SizedBox(height: getProportionateScreenHeight(18)),
+                if (provider.syncError != null || provider.pendingCount > 0)
+                  Padding(
+                    padding: const EdgeInsets.only(bottom: 12),
+                    child: Text(
+                      provider.syncError ??
+                          'Changes saved on this device. Waiting to sync.',
+                      style: const TextStyle(color: AppColors.textSecondary),
+                    ),
+                  ),
                 Text(
                   'Checklist items',
                   style: TextStyle(

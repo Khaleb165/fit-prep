@@ -1,9 +1,15 @@
+import 'dart:async';
+import 'dart:convert';
+
+import 'package:dio/dio.dart';
 import 'package:flutter/widgets.dart';
 
 import '../core/services/notification_service.dart';
+import '../core/services/plan_calendar.dart';
 import '../core/services/remote_plan_service.dart';
 import '../data/offline/hive.dart';
 import '../model/checklist_item.dart';
+import '../model/pending_plan_change.dart';
 import '../model/reminder_settings.dart';
 import '../model/workout_plan.dart';
 
@@ -11,405 +17,484 @@ class PlanProvider extends ChangeNotifier with WidgetsBindingObserver {
   PlanProvider({
     required HiveStorage storage,
     RemotePlanService? remotePlanService,
+    DateTime Function()? clock,
+    Future<void> Function(List<WorkoutPlan>)? syncNotifications,
+    bool autoSync = true,
   })  : _storage = storage,
-        _remotePlanService = remotePlanService ?? RemotePlanService() {
+        _remote = remotePlanService ?? RemotePlanService(),
+        _clock = clock ?? DateTime.now,
+        _notificationOverride = syncNotifications,
+        _autoSync = autoSync {
     _reminderDraft = _storage.getReminderDraft();
-    _plans = _storage.getWorkoutPlans();
+    _storage.sessionRevision.addListener(_sessionChanged);
     WidgetsBinding.instance.addObserver(this);
-    _initializePlanState();
+    _loadSession();
   }
 
   final HiveStorage _storage;
-  final RemotePlanService _remotePlanService;
+  final RemotePlanService _remote;
+  final DateTime Function() _clock;
+  final Future<void> Function(List<WorkoutPlan>)? _notificationOverride;
+  final bool _autoSync;
+  final List<WorkoutPlan> _plans = [];
+  final Map<String, PendingPlanChange> _pending = {};
+  final Map<String, WorkoutPlan?> _conflicts = {};
   late ReminderSettings _reminderDraft;
-  late final List<WorkoutPlan> _plans;
+  late PlanCalendar _calendar;
+  String? _owner;
+  int _generation = 0;
+  int _sequence = 0;
+  bool _disposed = false;
+  bool _foreground = true;
+  bool _creating = false;
+  bool _needsSync = false;
+  Future<void>? _sync;
+  Future<void> _writes = Future.value();
+  Future<void> _notifications = Future.value();
+  final Set<String> _notifiedIds = {};
+  Timer? _midnightTimer;
+  Timer? _syncTimer;
+  DateTime? _lastSyncedAt;
+  String? _syncError;
+  int _retrySeconds = 30;
 
   ReminderSettings get reminderDraft => _reminderDraft;
   List<WorkoutPlan> get plans => List.unmodifiable(_plans);
-  WorkoutPlan? get latestPlan {
-    if (_plans.isEmpty) {
-      return null;
-    }
+  bool get isSyncing => _sync != null;
+  String? get syncError => _syncError;
+  int get pendingCount => _pending.length;
+  Map<String, WorkoutPlan?> get conflicts => Map.unmodifiable(_conflicts);
+  DateTime? get lastSyncedAt => _lastSyncedAt;
+  WorkoutPlan? get latestPlan => _plans.isEmpty
+      ? null
+      : _plans.reduce((a, b) => a.createdAt.isAfter(b.createdAt) ? a : b);
 
-    WorkoutPlan latest = _plans.first;
-    for (final WorkoutPlan plan in _plans.skip(1)) {
-      if (plan.createdAt.isAfter(latest.createdAt)) {
-        latest = plan;
+  bool _current(int generation) => !_disposed && generation == _generation;
+
+  void _loadSession() {
+    _generation++;
+    _owner = _storage.getPlanOwnerKey();
+    _calendar = PlanCalendar(_storage.getUserTimezone());
+    _plans.clear();
+    _pending.clear();
+    _conflicts.clear();
+    _lastSyncedAt = null;
+    _syncError = null;
+    _sync = null;
+    _creating = false;
+    _needsSync = false;
+    _syncTimer?.cancel();
+    final state = _owner == null ? null : _storage.getPlanSyncState(_owner!);
+    if (state != null) {
+      _plans.addAll((state['plans'] as List).map(
+          (p) => _calendar.forToday(WorkoutPlan.fromMap(p as Map), _clock())));
+      final pending = state['pending'] as Map;
+      for (final entry in pending.entries) {
+        final change = PendingPlanChange.fromMap(entry.value as Map);
+        _pending[entry.key as String] = change;
+        if (change.sequence > _sequence) _sequence = change.sequence;
       }
+      _lastSyncedAt =
+          DateTime.tryParse(state['last_synced_at'] as String? ?? '');
     }
-
-    return latest;
+    // Legacy shared plans have no provable owner. Keep them on disk, but do
+    // not assign them to the next account that signs in.
+    _scheduleMidnight();
+    _scheduleNotifications();
+    if (_autoSync && _owner != null) {
+      scheduleMicrotask(() {
+        if (!_disposed) unawaited(refreshFromBackend());
+      });
+    }
   }
 
-  Future<void> _initializePlanState() async {
-    await _applyDailyChecklistResets();
-    await _fetchRemotePlans();
-    await _syncNotifications();
+  void _sessionChanged() {
+    _loadSession();
+    notifyListeners();
   }
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed) {
-      _initializePlanState();
+    _foreground = state == AppLifecycleState.resumed;
+    if (_foreground) {
+      unawaited(checkDailyReset());
+      unawaited(refreshFromBackend(onlyIfStale: true));
+    } else {
+      _syncTimer?.cancel();
+      _midnightTimer?.cancel();
     }
   }
 
-  Future<void> _syncNotifications() async {
-    await NotificationService.instance.syncPlans(_plans);
-  }
-
-  Future<void> _applyDailyChecklistResets() async {
-    bool changed = false;
-    final List<WorkoutPlan> updatedPlans = <WorkoutPlan>[];
-
-    for (final WorkoutPlan plan in _plans) {
-      final WorkoutPlan refreshedPlan = _planWithResetIfNeeded(plan);
-      if (!_plansEqual(plan, refreshedPlan)) {
-        changed = true;
+  Future<void> _change(void Function() action) {
+    final generation = _generation;
+    final owner = _owner;
+    final work = _writes.then((_) async {
+      if (!_current(generation) || owner == null) return;
+      final oldPlans = List<WorkoutPlan>.from(_plans);
+      final oldPending = Map<String, PendingPlanChange>.from(_pending);
+      action();
+      final state = <String, dynamic>{
+        'plans': _plans.map((p) => p.toMap()).toList(),
+        'pending': _pending.map((id, p) => MapEntry(id, p.toMap())),
+        'last_synced_at': _lastSyncedAt?.toIso8601String(),
+      };
+      try {
+        await _storage.savePlanSyncState(owner, state);
+      } catch (_) {
+        if (_current(generation)) {
+          _plans
+            ..clear()
+            ..addAll(oldPlans);
+          _pending
+            ..clear()
+            ..addAll(oldPending);
+          _syncError = 'Could not save changes on this device. Please try again.';
+          notifyListeners();
+        }
+        rethrow;
       }
-      updatedPlans.add(refreshedPlan);
-    }
-
-    if (!changed) {
-      return;
-    }
-
-    _plans
-      ..clear()
-      ..addAll(updatedPlans);
-    await _persistPlans();
-    await NotificationService.instance.syncPlans(_plans);
-    notifyListeners();
-  }
-
-  WorkoutPlan _planWithResetIfNeeded(WorkoutPlan plan) {
-    final DateTime now = DateTime.now();
-    final DateTime nextWorkoutDateTime = _nextWorkoutDateTime(
-      plan.reminderSettings,
-      now,
-    );
-    final DateTime resetBoundary = nextWorkoutDateTime.subtract(
-      const Duration(hours: 6),
-    );
-    final String workoutDateKey = _dateKey(nextWorkoutDateTime);
-
-    if (now.isBefore(resetBoundary) ||
-        plan.lastChecklistResetKey == workoutDateKey) {
-      return plan;
-    }
-
-    final List<ChecklistItem> resetItems = plan.items
-        .map(
-          (item) => item.copyWith(isChecked: false),
-        )
-        .toList();
-
-    return plan.copyWith(
-      items: resetItems,
-      lastChecklistResetKey: workoutDateKey,
-    );
-  }
-
-  bool _plansEqual(WorkoutPlan first, WorkoutPlan second) {
-    if (first.id != second.id ||
-        first.title != second.title ||
-        first.lastChecklistResetKey != second.lastChecklistResetKey ||
-        first.items.length != second.items.length) {
-      return false;
-    }
-
-    for (int index = 0; index < first.items.length; index++) {
-      final ChecklistItem firstItem = first.items[index];
-      final ChecklistItem secondItem = second.items[index];
-      if (firstItem.id != secondItem.id ||
-          firstItem.title != secondItem.title ||
-          firstItem.isChecked != secondItem.isChecked) {
-        return false;
+      if (_current(generation)) {
+        notifyListeners();
+        _scheduleNotifications();
       }
-    }
-
-    return true;
+    });
+    _writes = work.then<void>((_) {}, onError: (Object _, StackTrace __) {});
+    return work;
   }
 
-  DateTime _nextWorkoutDateTime(
-    ReminderSettings settings,
-    DateTime now,
-  ) {
-    DateTime workoutDateTime = DateTime(
-      now.year,
-      now.month,
-      now.day,
-      settings.hour,
-      settings.minute,
-    );
-
-    if (!workoutDateTime.isAfter(now)) {
-      workoutDateTime = workoutDateTime.add(const Duration(days: 1));
-    }
-
-    return workoutDateTime;
+  void _scheduleNotifications() {
+    final generation = _generation;
+    _notifications = _notifications.then((_) async {
+      if (!_current(generation)) return;
+      final plans = List<WorkoutPlan>.from(_plans);
+      if (_notificationOverride != null) {
+        await _notificationOverride(plans);
+        return;
+      }
+      final ids = plans.map((p) => p.id).toSet();
+      for (final id in _notifiedIds.difference(ids)) {
+        await NotificationService.instance.cancelPlanNotifications(id);
+      }
+      _notifiedIds
+        ..clear()
+        ..addAll(ids);
+      await NotificationService.instance.syncPlans(plans);
+    }).catchError((Object _) {});
   }
 
-  String _dateKey(DateTime dateTime) {
-    final String month = dateTime.month.toString().padLeft(2, '0');
-    final String day = dateTime.day.toString().padLeft(2, '0');
-    return '${dateTime.year}-$month-$day';
+  void _scheduleMidnight() {
+    _midnightTimer?.cancel();
+    if (_disposed || !_foreground || _owner == null) return;
+    _midnightTimer = Timer(_calendar.untilMidnight(_clock()), () {
+      unawaited(checkDailyReset());
+    });
+  }
+
+  Future<void> checkDailyReset() async {
+    final today = _calendar.dateKey(_clock());
+    if (_plans.any((p) => p.lastChecklistResetKey != today)) {
+      await _change(() {
+        for (var i = 0; i < _plans.length; i++) {
+          _plans[i] = _calendar.forToday(_plans[i], _clock());
+        }
+        // Pending payloads keep their original date for safe delayed delivery.
+      });
+    }
+    _scheduleMidnight();
   }
 
   WorkoutPlan? getPlanById(String id) {
-    final int index = _plans.indexWhere((plan) => plan.id == id);
-    if (index == -1) {
-      return null;
+    for (final plan in _plans) {
+      if (plan.id == id) return plan;
     }
-
-    return _plans[index];
+    return null;
   }
 
   Future<void> updateReminderDraft(ReminderSettings settings) async {
     _reminderDraft = settings;
-    await _storage.saveReminderDraft(_reminderDraft);
-    notifyListeners();
+    await _storage.saveReminderDraft(settings);
+    if (!_disposed) notifyListeners();
   }
 
-  Future<void> resetReminderDraft() async {
-    _reminderDraft = const ReminderSettings();
-    await _storage.saveReminderDraft(_reminderDraft);
-    notifyListeners();
-  }
-
-  Future<void> refreshFromBackend({bool rethrowErrors = false}) async {
-    await _fetchRemotePlans(rethrowErrors: rethrowErrors);
-    await _syncNotifications();
-  }
+  Future<void> resetReminderDraft() =>
+      updateReminderDraft(const ReminderSettings());
 
   Future<void> clearLocalPlans() async {
-    for (final plan in _plans) {
-      await NotificationService.instance.cancelPlanNotifications(plan.id);
-    }
-    _plans.clear();
-    await _persistPlans();
-    notifyListeners();
+    // Logout hides the account; its durable pending work survives for next login.
+    _loadSession();
+    if (!_disposed) notifyListeners();
+    await _notifications;
   }
 
   Future<WorkoutPlan?> createPlanFromChecklist(
       List<ChecklistItem> items) async {
-    if (items.isEmpty) {
-      return null;
+    if (items.isEmpty || _creating) return null;
+    if (_owner == null) throw StateError('Sign in to create a plan.');
+    final generation = _generation;
+    _creating = true;
+    try {
+      final now = _clock();
+      final plan = await _remote.createPlan(WorkoutPlan(
+        id: now.microsecondsSinceEpoch.toString(),
+        title: '${_reminderDraft.periodLabel} Workout Plan',
+        items: List.from(items),
+        reminderSettings: _reminderDraft,
+        createdAt: now,
+        lastChecklistResetKey: _calendar.dateKey(now),
+      ));
+      if (!_current(generation)) return null;
+      await _change(() {
+        _sequence++;
+        _plans.removeWhere((p) => p.id == plan.id);
+        _plans.insert(0, _calendar.forToday(plan, _clock()));
+      });
+      if (!_current(generation)) return null;
+      await resetReminderDraft();
+      await NotificationService.instance.showPlanCreatedNotification(plan);
+      return plan;
+    } finally {
+      if (_current(generation)) _creating = false;
     }
-
-    final DateTime now = DateTime.now();
-    final WorkoutPlan plan = WorkoutPlan(
-      id: now.microsecondsSinceEpoch.toString(),
-      title: '${_reminderDraft.periodLabel} Workout Plan',
-      items: items
-          .map(
-            (item) => ChecklistItem(
-              id: item.id,
-              title: item.title,
-              isChecked: item.isChecked,
-            ),
-          )
-          .toList(),
-      reminderSettings: _reminderDraft,
-      createdAt: now,
-      lastChecklistResetKey: null,
-    );
-
-    final WorkoutPlan planToSave = await _createRemotePlan(plan);
-
-    _plans.insert(0, planToSave);
-    _reminderDraft = const ReminderSettings();
-    await _persistPlans();
-    await _storage.saveReminderDraft(_reminderDraft);
-    await NotificationService.instance.showPlanCreatedNotification(planToSave);
-    await NotificationService.instance.schedulePlanNotifications(planToSave);
-    notifyListeners();
-    return planToSave;
   }
 
-  Future<void> togglePlanItem(String planId, String itemId) async {
-    final WorkoutPlan? plan = getPlanById(planId);
-    if (plan == null) {
-      return;
-    }
+  Future<void> _edit(
+      String planId, WorkoutPlan Function(WorkoutPlan) edit) async {
+    await _change(() {
+      final index = _plans.indexWhere((p) => p.id == planId);
+      if (index == -1) return;
+      final plan = edit(_calendar.forToday(_plans[index], _clock()));
+      _plans[index] = plan;
+      _pending[planId] = PendingPlanChange(sequence: ++_sequence, plan: plan);
+    });
+    _queueSync();
+  }
 
-    final int itemIndex = plan.items.indexWhere((item) => item.id == itemId);
-    if (itemIndex == -1) {
-      return;
-    }
-
-    final List<ChecklistItem> updatedItems =
-        List<ChecklistItem>.from(plan.items);
-    final ChecklistItem item = updatedItems[itemIndex];
-    updatedItems[itemIndex] = item.copyWith(isChecked: !item.isChecked);
-
-    await _replacePlan(
+  Future<void> togglePlanItem(String planId, String itemId) => _edit(
       planId,
-      plan.copyWith(items: updatedItems),
-    );
-  }
+      (plan) => plan.copyWith(
+          items: plan.items
+              .map((item) => item.id == itemId
+                  ? item.copyWith(isChecked: !item.isChecked)
+                  : item)
+              .toList()));
 
   Future<void> updatePlanItem(
-    String planId,
-    String itemId,
-    String title,
-  ) async {
-    final String trimmedTitle = title.trim();
-    if (trimmedTitle.isEmpty) {
-      return;
-    }
-
-    final WorkoutPlan? plan = getPlanById(planId);
-    if (plan == null) {
-      return;
-    }
-
-    final int itemIndex = plan.items.indexWhere((item) => item.id == itemId);
-    if (itemIndex == -1) {
-      return;
-    }
-
-    final List<ChecklistItem> updatedItems =
-        List<ChecklistItem>.from(plan.items);
-    updatedItems[itemIndex] = updatedItems[itemIndex].copyWith(
-      title: trimmedTitle,
-    );
-
-    await _replacePlan(
-      planId,
-      plan.copyWith(items: updatedItems),
-    );
+      String planId, String itemId, String title) async {
+    if (title.trim().isEmpty) return;
+    await _edit(
+        planId,
+        (plan) => plan.copyWith(
+            items: plan.items
+                .map((item) => item.id == itemId
+                    ? item.copyWith(title: title.trim())
+                    : item)
+                .toList()));
   }
 
-  Future<void> deletePlanItem(String planId, String itemId) async {
-    final WorkoutPlan? plan = getPlanById(planId);
-    if (plan == null) {
-      return;
-    }
-
-    final List<ChecklistItem> updatedItems =
-        plan.items.where((item) => item.id != itemId).toList();
-
-    await _replacePlan(
+  Future<void> deletePlanItem(String planId, String itemId) => _edit(
       planId,
-      plan.copyWith(items: updatedItems),
-    );
-  }
+      (plan) => plan.copyWith(
+          items: plan.items.where((i) => i.id != itemId).toList()));
 
-  Future<void> updatePlanReminder(
-    String planId,
-    ReminderSettings reminderSettings,
-  ) async {
-    final WorkoutPlan? plan = getPlanById(planId);
-    if (plan == null) {
-      return;
-    }
-
-    await _replacePlan(
-      planId,
-      plan.copyWith(
-        title: '${reminderSettings.periodLabel} Workout Plan',
-        reminderSettings: reminderSettings,
-        lastChecklistResetKey: null,
-      ),
-    );
-  }
+  Future<void> updatePlanReminder(String planId, ReminderSettings settings) =>
+      _edit(
+          planId,
+          (plan) => plan.copyWith(
+                title: '${settings.periodLabel} Workout Plan',
+                reminderSettings: settings,
+              ));
 
   Future<void> deletePlan(String planId) async {
-    final int index = _plans.indexWhere((plan) => plan.id == planId);
-    if (index == -1) {
-      return;
-    }
+    await _change(() {
+      _plans.removeWhere((p) => p.id == planId);
+      _pending[planId] = PendingPlanChange(sequence: ++_sequence);
+      _conflicts.remove(planId);
+    });
+    _queueSync();
+  }
 
-    final WorkoutPlan removedPlan = _plans.removeAt(index);
-    await _persistPlans();
-    await NotificationService.instance.cancelPlanNotifications(planId);
+  void _queueSync() {
+    _needsSync = true;
+    if (_autoSync && _foreground) {
+      _syncTimer?.cancel();
+      _syncTimer = Timer(const Duration(milliseconds: 400), () {
+        unawaited(refreshFromBackend());
+      });
+    }
+  }
+
+  Future<void> refreshFromBackend(
+      {bool rethrowErrors = false, bool onlyIfStale = false}) {
+    if (_disposed || _owner == null) return Future.value();
+    if (_sync != null) return _sync!;
+    if (onlyIfStale &&
+        _pending.isEmpty &&
+        _lastSyncedAt != null &&
+        _clock().difference(_lastSyncedAt!) < const Duration(minutes: 2)) {
+      return Future.value();
+    }
+    final generation = _generation;
+    final future = _runSync(generation);
+    _sync = future;
     notifyListeners();
-    await _deleteRemotePlanIfPossible(removedPlan.id);
+    return future;
   }
 
-  Future<void> _replacePlan(
-    String planId,
-    WorkoutPlan updatedPlan,
-  ) async {
-    final int index = _plans.indexWhere((plan) => plan.id == planId);
-    if (index == -1) {
-      return;
-    }
-
-    _plans[index] = updatedPlan;
-    await _persistPlans();
-    await NotificationService.instance.schedulePlanNotifications(updatedPlan);
-    notifyListeners();
-    await _updateRemotePlanIfPossible(updatedPlan);
-  }
-
-  Future<void> _persistPlans() async {
-    await _storage.saveWorkoutPlans(_plans);
-  }
-
-  Future<void> _fetchRemotePlans({bool rethrowErrors = false}) async {
-    if (!_canSyncRemotePlans()) {
-      return;
-    }
-
+  Future<void> _runSync(int generation) async {
+    // Allow _sync to be installed before even a synchronous failure completes.
+    await Future<void>.value();
+    if (!_current(generation)) return;
+    _needsSync = false;
     try {
-      final remotePlans = await _remotePlanService.fetchPlans(
-        localPlans: _plans,
-      );
-      _plans
-        ..clear()
-        ..addAll(remotePlans);
-
-      await _persistPlans();
-      notifyListeners();
+      if (!_storage.hasUserProfile) {
+        final profile = await _remote.fetchUserProfile();
+        if (!_current(generation)) return;
+        await _storage.saveUserProfile(profile);
+        if (!_current(generation)) return;
+        _calendar = PlanCalendar(_storage.getUserTimezone());
+      }
+      await checkDailyReset();
+      await _writes;
+      if (!_current(generation)) return;
+      final batch = Map<String, PendingPlanChange>.from(_pending);
+      for (final entry in batch.entries) {
+        if (!_current(generation)) return;
+        if (_conflicts.containsKey(entry.key)) continue;
+        WorkoutPlan? saved;
+        try {
+          if (entry.value.plan == null) {
+            await _remote.deletePlan(entry.key);
+          } else {
+            saved = await _remote.updatePlan(entry.value.plan!);
+          }
+        } on DioException catch (error) {
+          if (error.response?.statusCode != 409 &&
+              error.response?.statusCode != 404) {
+            rethrow;
+          }
+          final server = await _remote.fetchPlan(entry.key);
+          if (!_current(generation)) return;
+          // A successful write whose response was lost can be acknowledged.
+          if (server != null &&
+              entry.value.plan != null &&
+              jsonEncode(server.toApiJson()) ==
+                  jsonEncode(entry.value.plan!.toApiJson())) {
+            saved = server;
+          } else {
+            if (_pending[entry.key]?.plan != null) {
+              _conflicts[entry.key] = server;
+            }
+            continue;
+          }
+        }
+        if (!_current(generation)) return;
+        await _change(() {
+          final current = _pending[entry.key];
+          if (current?.sequence == entry.value.sequence) {
+            _pending.remove(entry.key);
+            if (saved != null) _setPlan(_calendar.forToday(saved, _clock()));
+          } else if (current?.plan != null && saved != null) {
+            // An edit made during the request remains queued on the new revision.
+            final rebased = current!.plan!.copyWith(revision: saved.revision);
+            _pending[entry.key] =
+                PendingPlanChange(sequence: current.sequence, plan: rebased);
+            _setPlan(_calendar.forToday(rebased, _clock()));
+            _needsSync = true;
+          }
+        });
+      }
+      if (!_current(generation)) return;
+      final beforeFetch = _sequence;
+      final remotePlans = await _remote.fetchPlans();
+      if (!_current(generation)) return;
+      await _change(() {
+        // Preserve local changes and creations that happened while GET was running.
+        if (_sequence != beforeFetch || _creating) return;
+        final localPending =
+            _plans.where((p) => _pending.containsKey(p.id)).toList();
+        _plans
+          ..clear()
+          ..addAll(remotePlans
+              .where((p) => !_pending.containsKey(p.id))
+              .map((p) => _calendar.forToday(p, _clock())))
+          ..addAll(localPending);
+        _plans.sort((a, b) => b.createdAt.compareTo(a.createdAt));
+        _lastSyncedAt = _clock();
+      });
+      if (!_current(generation)) return;
+      _syncError = _conflicts.isEmpty
+          ? null
+          : 'Some plans changed on another device. Review your changes.';
+      _retrySeconds = 30;
     } catch (error) {
-      debugPrint('Failed to fetch remote plans: $error');
-      if (rethrowErrors) {
-        rethrow;
+      if (_current(generation)) {
+        final status =
+            error is DioException ? error.response?.statusCode : null;
+        _syncError = status == 401
+            ? 'Sign in again to sync. Your changes are saved on this device.'
+            : 'Could not sync. Saved plans and pending changes are available on this device.';
+      }
+    } finally {
+      if (_current(generation)) {
+        _sync = null;
+        notifyListeners();
+        if (_autoSync && _foreground) {
+          _syncTimer?.cancel();
+          final seconds =
+              _syncError != null ? _retrySeconds : (_needsSync ? 1 : 120);
+          _retrySeconds = (_retrySeconds * 2).clamp(30, 300);
+          _syncTimer = Timer(Duration(seconds: seconds),
+              () => unawaited(refreshFromBackend()));
+        }
       }
     }
   }
 
-  Future<WorkoutPlan> _createRemotePlan(WorkoutPlan plan) async {
-    if (!_canSyncRemotePlans()) {
-      return plan;
-    }
-
-    return _remotePlanService.createPlan(plan);
-  }
-
-  Future<void> _updateRemotePlanIfPossible(WorkoutPlan plan) async {
-    if (!_canSyncRemotePlans()) {
-      return;
-    }
-
-    try {
-      await _remotePlanService.updatePlan(plan);
-    } catch (error) {
-      debugPrint('Failed to update remote plan: $error');
+  void _setPlan(WorkoutPlan plan) {
+    final index = _plans.indexWhere((p) => p.id == plan.id);
+    if (index >= 0) {
+      _plans[index] = plan;
+    } else {
+      _plans.add(plan);
     }
   }
 
-  Future<void> _deleteRemotePlanIfPossible(String planId) async {
-    if (!_canSyncRemotePlans()) {
-      return;
+  Future<void> resolveConflict(String id, {required bool keepLocal}) async {
+    if (!_conflicts.containsKey(id)) return;
+    final generation = _generation;
+    // Refresh before resolution so the next write is conditional on this version.
+    final server = await _remote.fetchPlan(id);
+    if (!_current(generation)) return;
+    if (keepLocal && server == null) {
+      throw StateError('This plan was deleted on the server.');
     }
-
-    try {
-      await _remotePlanService.deletePlan(planId);
-    } catch (error) {
-      debugPrint('Failed to delete remote plan: $error');
-    }
-  }
-
-  bool _canSyncRemotePlans() {
-    return _storage.getIsLoggedIn() &&
-        (_storage.getToken()?.isNotEmpty ?? false);
+    await _change(() {
+      if (keepLocal) {
+        final local = getPlanById(id);
+        if (local != null) {
+          final plan = _calendar
+              .forToday(local, _clock())
+              .copyWith(revision: server!.revision);
+          _pending[id] = PendingPlanChange(sequence: ++_sequence, plan: plan);
+          _setPlan(plan);
+        }
+      } else {
+        _pending.remove(id);
+        _plans.removeWhere((p) => p.id == id);
+        if (server != null) _setPlan(_calendar.forToday(server, _clock()));
+      }
+      _conflicts.remove(id);
+    });
+    _queueSync();
   }
 
   @override
   void dispose() {
+    _disposed = true;
+    _generation++;
+    _midnightTimer?.cancel();
+    _syncTimer?.cancel();
+    _storage.sessionRevision.removeListener(_sessionChanged);
     WidgetsBinding.instance.removeObserver(this);
     super.dispose();
   }
