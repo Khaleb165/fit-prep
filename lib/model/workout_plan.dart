@@ -9,6 +9,7 @@ class WorkoutPlan {
     required this.reminderSettings,
     required this.createdAt,
     this.lastChecklistResetKey,
+    this.revision = 0,
   });
 
   final String id;
@@ -17,6 +18,7 @@ class WorkoutPlan {
   final ReminderSettings reminderSettings;
   final DateTime createdAt;
   final String? lastChecklistResetKey;
+  final int revision;
 
   WorkoutPlan copyWith({
     String? id,
@@ -25,6 +27,7 @@ class WorkoutPlan {
     ReminderSettings? reminderSettings,
     DateTime? createdAt,
     String? lastChecklistResetKey,
+    int? revision,
   }) {
     return WorkoutPlan(
       id: id ?? this.id,
@@ -34,6 +37,7 @@ class WorkoutPlan {
       createdAt: createdAt ?? this.createdAt,
       lastChecklistResetKey:
           lastChecklistResetKey ?? this.lastChecklistResetKey,
+      revision: revision ?? this.revision,
     );
   }
 
@@ -45,6 +49,7 @@ class WorkoutPlan {
       'reminderSettings': reminderSettings.toMap(),
       'createdAt': createdAt.toIso8601String(),
       'lastChecklistResetKey': lastChecklistResetKey,
+      'revision': revision,
     };
   }
 
@@ -63,6 +68,8 @@ class WorkoutPlan {
       'gym_session': _gymSessionFor(reminderSettings.selectedPeriodIndex),
       'packing_time': _packingTimeFor(reminderSettings),
       'reminder': reminderSettings.remindBefore ? 'one_hour_before' : 'on_time',
+      if (lastChecklistResetKey != null)
+        'completion_date': lastChecklistResetKey,
     };
   }
 
@@ -88,6 +95,7 @@ class WorkoutPlan {
       createdAt: DateTime.tryParse(map['createdAt'] as String? ?? '') ??
           DateTime.now(),
       lastChecklistResetKey: map['lastChecklistResetKey'] as String?,
+      revision: map['revision'] as int? ?? 0,
     );
   }
 
@@ -102,15 +110,13 @@ class WorkoutPlan {
       id: json['id']?.toString() ?? localFallback?.id ?? '',
       title:
           json['title']?.toString() ?? localFallback?.title ?? 'Workout Plan',
-      items: rawItems.isEmpty
-          ? localFallback?.items ?? const <ChecklistItem>[]
-          : rawItems
-              .map(
-                (item) => _checklistItemFromApiJson(
-                  Map<String, dynamic>.from(item as Map),
-                ),
-              )
-              .toList(),
+      items: rawItems
+          .map(
+            (item) => _checklistItemFromApiJson(
+              Map<String, dynamic>.from(item as Map),
+            ),
+          )
+          .toList(),
       reminderSettings: _reminderSettingsFromApiJson(
         json,
         localFallback?.reminderSettings,
@@ -118,7 +124,9 @@ class WorkoutPlan {
       createdAt: DateTime.tryParse(json['created_at']?.toString() ?? '') ??
           localFallback?.createdAt ??
           DateTime.now(),
-      lastChecklistResetKey: localFallback?.lastChecklistResetKey,
+      lastChecklistResetKey: json['completion_date'] as String? ??
+          json['last_checklist_reset_key'] as String?,
+      revision: json['revision'] as int? ?? 0,
     );
   }
 
