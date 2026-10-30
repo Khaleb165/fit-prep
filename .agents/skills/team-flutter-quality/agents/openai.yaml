@@ -1,0 +1,4 @@
+interface:
+  display_name: "Team Flutter Quality"
+  short_description: "Regression checks, flavors and release verification"
+  default_prompt: "Use $team-flutter-quality to implement the requested change using the team mobile conventions."

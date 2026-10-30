@@ -1,0 +1,4 @@
+interface:
+  display_name: "Team Flutter Development"
+  short_description: "Architecture, core files and feature implementation"
+  default_prompt: "Use $team-flutter-development to implement the requested change using the team mobile conventions."

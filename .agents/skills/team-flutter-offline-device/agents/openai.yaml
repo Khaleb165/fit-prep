@@ -1,0 +1,4 @@
+interface:
+  display_name: "Team Flutter Offline & Devices"
+  short_description: "Durable drafts, scanning, NFC and device workflows"
+  default_prompt: "Use $team-flutter-offline-device to implement the requested change using the team mobile conventions."

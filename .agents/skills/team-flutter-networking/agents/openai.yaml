@@ -1,0 +1,4 @@
+interface:
+  display_name: "Team Flutter Networking"
+  short_description: "Dio, payloads, authentication and session integrity"
+  default_prompt: "Use $team-flutter-networking to implement the requested change using the team mobile conventions."

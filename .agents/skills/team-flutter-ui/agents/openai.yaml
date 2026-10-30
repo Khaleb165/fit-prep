@@ -1,0 +1,4 @@
+interface:
+  display_name: "Team Flutter UI"
+  short_description: "Themes, shared widgets and responsive screens"
+  default_prompt: "Use $team-flutter-ui to implement the requested change using the team mobile conventions."
