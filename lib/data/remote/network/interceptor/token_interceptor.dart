@@ -1,158 +1,106 @@
-import 'dart:async';
-import 'dart:collection';
 import 'package:dio/dio.dart';
 import 'package:fit_prep/data/offline/hive.dart';
-import 'package:flutter/material.dart';
-
-import '../../../../model/sign_in.dart';
 
 class TokenInterceptor extends Interceptor {
-  static const String _skipAuthTokenKey = 'skip_auth_token';
-  static const String _skipAuthRefreshKey = 'skip_auth_refresh';
+  TokenInterceptor(this._dio, {HiveStorage? storage})
+      : _storage = storage ?? HiveStorage.instance;
 
   final Dio _dio;
-  bool _isRefreshing = false;
-  late final Queue<PendingRequest> _queue;
-  final _storage = HiveStorage.instance;
+  final HiveStorage _storage;
+  Future<void>? _refresh;
+  int? _refreshRevision;
 
-  TokenInterceptor(this._dio) {
-    _queue = Queue();
-    debugPrint('TokenInterceptor initialized');
-  }
+  bool _isPublic(RequestOptions options) =>
+      options.extra['skip_auth_token'] == true ||
+      options.path == '/auth/login' ||
+      options.path == '/auth/register' ||
+      options.path == '/presets';
 
   @override
-  Future<void> onRequest(
-      RequestOptions options, RequestInterceptorHandler handler) async {
-    debugPrint(
-        'TokenInterceptor onRequest -> ${options.method} ${options.path}');
-
-    if (options.extra[_skipAuthTokenKey] == true) {
+  void onRequest(RequestOptions options, RequestInterceptorHandler handler) {
+    if (_isPublic(options)) {
+      options.headers.remove('Authorization');
       handler.next(options);
       return;
     }
-
-    final token = await _storage.getToken();
-    // ignore: unnecessary_null_comparison
-    if (token != null) {
-      options.headers['Authorization'] = 'Bearer $token';
-      debugPrint('Added Authorization header: Bearer $token');
-    } else {
-      debugPrint('No token found in HiveStorage');
+    options.extra.putIfAbsent(
+      'session_revision',
+      () => _storage.sessionRevision.value,
+    );
+    if (options.extra['session_revision'] != _storage.sessionRevision.value) {
+      handler.reject(DioException(
+        requestOptions: options,
+        type: DioExceptionType.cancel,
+        message: 'Session changed.',
+      ));
+      return;
     }
+    final token = _storage.getToken();
+    if (token != null) options.headers['Authorization'] = 'Bearer $token';
     handler.next(options);
   }
 
   @override
   Future<void> onError(
       DioException err, ErrorInterceptorHandler handler) async {
-    final status = err.response?.statusCode;
-    final message = _errorMessageFrom(err.response?.data);
-    debugPrint(
-      'TokenInterceptor onError -> status: $status, message: $message',
-    );
-
-    final shouldRefresh = status == 401 &&
-        err.requestOptions.extra[_skipAuthRefreshKey] != true &&
-        _isExpiredTokenMessage(message);
-
-    if (shouldRefresh) {
-      debugPrint('Queueing failed request: ${err.requestOptions.path}');
-      _queue.add(PendingRequest(err.requestOptions, handler));
-      if (!_isRefreshing) {
-        _isRefreshing = true;
-        debugPrint('Refreshing token...');
+    final options = err.requestOptions;
+    final revision = options.extra['session_revision'];
+    if (err.response?.statusCode != 401 ||
+        _isPublic(options) ||
+        options.extra['skip_auth_refresh'] == true ||
+        options.extra['auth_retried'] == true ||
+        revision != _storage.sessionRevision.value) {
+      handler.next(err);
+      return;
+    }
+    try {
+      final token = _storage.getToken();
+      if (options.headers['Authorization'] == 'Bearer $token') {
+        if (_refresh == null || _refreshRevision != revision) {
+          _refreshRevision = revision as int;
+          _refresh = _refreshToken(revision);
+        }
+        final pending = _refresh!;
         try {
-          await _refreshToken();
-          final newToken = await _storage.getToken();
-          debugPrint('New token acquired: $newToken');
-          for (final pending in _queue) {
-            debugPrint('Retrying request: ${pending.options.path}');
-            pending.options.headers['Authorization'] = 'Bearer $newToken';
-            final clone = await _dio.request(
-              pending.options.path,
-              data: pending.options.data,
-              queryParameters: pending.options.queryParameters,
-              options: Options(
-                method: pending.options.method,
-                headers: pending.options.headers,
-                contentType: pending.options.contentType,
-                responseType: pending.options.responseType,
-              ),
-            );
-            debugPrint('Response for retried request: ${clone.statusCode}');
-            pending.handler.resolve(clone);
-          }
-        } catch (e) {
-          debugPrint('Error refreshing token: $e');
-          for (final pending in _queue) {
-            pending.handler.next(err);
-          }
+          await pending;
         } finally {
-          _queue.clear();
-          _isRefreshing = false;
-          debugPrint('Token refresh process completed');
+          if (identical(_refresh, pending)) _refresh = null;
         }
       }
-    } else {
+      if (revision != _storage.sessionRevision.value) {
+        handler.next(err);
+        return;
+      }
+      options.extra['auth_retried'] = true;
+      options.headers['Authorization'] = 'Bearer ${_storage.getToken()}';
+      handler.resolve(await _dio.fetch<dynamic>(options));
+    } on DioException catch (error) {
+      handler.next(error);
+    } catch (_) {
       handler.next(err);
     }
   }
 
-  Future<void> _refreshToken() async {
-    debugPrint('TokenInterceptor _refreshToken called');
-    final username = await _storage.getUsername();
-    final password = await _storage.getPassword();
-    if (username == null ||
-        username.isEmpty ||
-        password == null ||
-        password.isEmpty) {
+  Future<void> _refreshToken(int revision) async {
+    final username = _storage.getUsername();
+    final password = _storage.getPassword();
+    if (username == null || password == null) {
       throw StateError('Stored credentials are missing.');
     }
-
-    final credentials = SignInModel(username: username, password: password);
-    debugPrint('Refreshing token with credentials for user: $username');
-
-    final response = await _dio.post(
+    final response = await _dio.post<dynamic>(
       '/auth/login',
-      options: Options(
-        extra: const {
-          _skipAuthTokenKey: true,
-          _skipAuthRefreshKey: true,
-        },
-      ),
-      data: credentials.toJson(),
+      data: {'username': username, 'password': password},
+      options:
+          Options(extra: {'skip_auth_token': true, 'skip_auth_refresh': true}),
     );
-    debugPrint(
-        'Refresh token response: ${response.statusCode} ${response.data}');
-
-    final responseData = response.data;
-    final newToken = responseData is Map
-        ? (responseData['token'] ?? responseData['access_token'])?.toString()
-        : null;
-    if (newToken == null || newToken.isEmpty) {
-      throw StateError('Token refresh response did not include a token.');
+    if (revision != _storage.sessionRevision.value) {
+      throw StateError('Session changed.');
     }
-
-    await _storage.setToken(newToken);
-    debugPrint('Token saved to HiveStorage: $newToken');
-  }
-
-  String? _errorMessageFrom(dynamic data) {
-    if (data is Map) {
-      return (data['error'] ?? data['detail'] ?? data['message'])?.toString();
+    final data = response.data;
+    final token = data is Map ? data['token'] : null;
+    if (token is! String || token.isEmpty) {
+      throw const FormatException('Missing auth token.');
     }
-
-    return data?.toString();
+    await _storage.setToken(token);
   }
-
-  bool _isExpiredTokenMessage(String? message) {
-    return message == 'Invalid or expired token.' ||
-        message == 'Could not validate credentials';
-  }
-}
-
-class PendingRequest {
-  final RequestOptions options;
-  final ErrorInterceptorHandler handler;
-  PendingRequest(this.options, this.handler);
 }
