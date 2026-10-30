@@ -1,5 +1,6 @@
 import 'package:fit_prep/data/offline/hive.dart';
 import 'package:fit_prep/data/remote/network/dio_client.dart';
+import 'package:flutter_timezone/flutter_timezone.dart';
 
 import 'auth_service.dart';
 
@@ -19,12 +20,19 @@ class RemoteAuthService implements AuthService {
     required String email,
     required String password,
   }) async {
+    String timezone = 'UTC';
+    try {
+      timezone = await FlutterTimezone.getLocalTimezone();
+    } catch (_) {
+      // Match the backend's fallback on platforms without timezone support.
+    }
     final response = await _request(
       '/auth/register',
       {
         'username': username.trim(),
         'email': email.trim(),
         'password': password,
+        'timezone': timezone,
       },
     );
 
@@ -80,21 +88,27 @@ class RemoteAuthService implements AuthService {
     if (token == null || token.isEmpty) {
       throw const AuthException('Server did not return an auth token.');
     }
+    if (user is! Map<String, dynamic> ||
+        user['id'] is! String ||
+        (user['id'] as String).isEmpty) {
+      throw const AuthException('Server did not return a user profile.');
+    }
 
+    await _storage.clearSession();
     await _storage.setToken(token);
-    await _storage.setIsLoggedIn(true);
     await _storage.setPassword(password);
 
-    if (user is Map<String, dynamic>) {
-      final username = user['username']?.toString();
-      final email = user['email']?.toString();
+    await _storage.saveUserProfile(user);
+    final username = user['username']?.toString();
+    final email = user['email']?.toString();
 
-      if (username != null && username.isNotEmpty) {
-        await _storage.setUsername(username);
-      }
-      if (email != null && email.isNotEmpty) {
-        await _storage.setEmail(email);
-      }
+    if (username != null && username.isNotEmpty) {
+      await _storage.setUsername(username);
     }
+    if (email != null && email.isNotEmpty) {
+      await _storage.setEmail(email);
+    }
+    await _storage.setIsLoggedIn(true);
+    _storage.notifySessionChanged();
   }
 }
