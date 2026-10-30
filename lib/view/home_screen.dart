@@ -1,3 +1,5 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:provider/provider.dart';
 
@@ -25,7 +27,6 @@ class _HomePageState extends State<HomePage> {
   static const int _plansTabIndex = 1;
 
   late int _selectedIndex;
-  bool _isRefreshingPlans = false;
   final _authService = RemoteAuthService();
 
   void _openSignIn() {
@@ -40,42 +41,14 @@ class _HomePageState extends State<HomePage> {
     _selectedIndex = widget.initialTabIndex;
   }
 
-  Future<void> _handleDestinationSelected(int index) async {
-    if (index != _plansTabIndex) {
-      setState(() {
-        _selectedIndex = index;
-      });
-      return;
-    }
-
-    if (_isRefreshingPlans) {
-      return;
-    }
-
+  void _handleDestinationSelected(int index) {
     setState(() {
-      _isRefreshingPlans = true;
+      _selectedIndex = index;
     });
-
-    try {
-      await context.read<PlanProvider>().refreshFromBackend(
-            rethrowErrors: true,
-          );
-    } catch (error) {
-      debugPrint('Failed to refresh plans before opening tab: $error');
-      if (context.mounted) {
-        ScaffoldMessenger.of(context).showSnackBar(
-          const SnackBar(
-            content: Text('Could not refresh plans. Showing saved plans.'),
-          ),
-        );
-      }
-    } finally {
-      if (mounted) {
-        setState(() {
-          _selectedIndex = index;
-          _isRefreshingPlans = false;
-        });
-      }
+    if (index == _plansTabIndex) {
+      unawaited(context.read<PlanProvider>().checkDailyReset());
+      unawaited(
+          context.read<PlanProvider>().refreshFromBackend(onlyIfStale: true));
     }
   }
 
@@ -149,25 +122,15 @@ class _HomePageState extends State<HomePage> {
           indicatorColor: AppColors.deepBlue.withAlpha(30),
           labelBehavior: NavigationDestinationLabelBehavior.alwaysShow,
           onDestinationSelected: _handleDestinationSelected,
-          destinations: [
-            const NavigationDestination(
+          destinations: const [
+            NavigationDestination(
               icon: Icon(Icons.home_outlined),
               selectedIcon: Icon(Icons.home),
               label: 'Home',
             ),
             NavigationDestination(
-              icon: _isRefreshingPlans
-                  ? const SizedBox.square(
-                      dimension: 24,
-                      child: CircularProgressIndicator(strokeWidth: 2.4),
-                    )
-                  : const Icon(Icons.calendar_month_outlined),
-              selectedIcon: _isRefreshingPlans
-                  ? const SizedBox.square(
-                      dimension: 24,
-                      child: CircularProgressIndicator(strokeWidth: 2.4),
-                    )
-                  : const Icon(Icons.calendar_month),
+              icon: Icon(Icons.calendar_month_outlined),
+              selectedIcon: Icon(Icons.calendar_month),
               label: 'Plans',
             ),
           ],
