@@ -1,3 +1,7 @@
+import 'dart:convert';
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter_dotenv/flutter_dotenv.dart';
 import 'package:hive_flutter/hive_flutter.dart';
 
 import '../../model/checklist_item.dart';
@@ -8,6 +12,7 @@ class HiveStorage {
   HiveStorage._();
 
   static final HiveStorage instance = HiveStorage._();
+  final ValueNotifier<int> sessionRevision = ValueNotifier<int>(0);
 
   static const String _settingsBoxName = 'settings_box';
   static const String _checklistBoxName = 'checklist_box';
@@ -29,6 +34,50 @@ class HiveStorage {
 
   Box get _settingsBox => Hive.box(_settingsBoxName);
   Box get _checklistBox => Hive.box(_checklistBoxName);
+
+  String? getPlanOwnerKey() {
+    if (!getIsLoggedIn()) return null;
+    var userId = _settingsBox.get('user_id') as String?;
+    // Existing sessions predate saved profile IDs. The token identifies the
+    // cache owner only; the server still authenticates every request.
+    if (userId == null) {
+      try {
+        final payload = getToken()!.split('.')[1];
+        userId = (jsonDecode(utf8.decode(base64Url.decode(
+          base64Url.normalize(payload),
+        ))) as Map)['sub']
+            ?.toString();
+      } catch (_) {
+        return null;
+      }
+    }
+    if (userId == null || userId.isEmpty) return null;
+    final environment =
+        (dotenv.env['API_URL'] ?? '').replaceFirst(RegExp(r'/+$'), '');
+    return jsonEncode([environment, userId]);
+  }
+
+  String getUserTimezone() =>
+      _settingsBox.get('user_timezone') as String? ?? 'UTC';
+
+  bool get hasUserProfile => _settingsBox.get('user_id') is String;
+
+  Future<void> saveUserProfile(Map<String, dynamic> user) async {
+    await _settingsBox.putAll({
+      'user_id': user['id']?.toString(),
+      'user_timezone': user['timezone']?.toString() ?? 'UTC',
+    });
+  }
+
+  void notifySessionChanged() => sessionRevision.value++;
+
+  Map<dynamic, dynamic>? getPlanSyncState(String owner) {
+    final value = _checklistBox.get('plan_sync_v1:$owner');
+    return value is Map ? Map<dynamic, dynamic>.from(value) : null;
+  }
+
+  Future<void> savePlanSyncState(String owner, Map<String, dynamic> state) =>
+      _checklistBox.put('plan_sync_v1:$owner', state);
 
   bool getIsFirstTime() {
     return _settingsBox.get(_firstTimeKey, defaultValue: true) as bool;
@@ -141,10 +190,15 @@ class HiveStorage {
 
   // clear all session-related data
   Future<void> clearSession() async {
+    // Invalidate in-flight requests before any asynchronous credential writes.
+    await _settingsBox.put(_isLoggedInKey, false);
+    notifySessionChanged();
     await _settingsBox.delete(_tokenKey);
     await _settingsBox.delete(_usernameKey);
     await _settingsBox.delete(_passwordKey);
     await _settingsBox.delete(_emailKey);
+    await _settingsBox.delete('user_id');
+    await _settingsBox.delete('user_timezone');
     await _settingsBox.put(_isLoggedInKey, false);
   }
 }
