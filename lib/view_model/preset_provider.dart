@@ -33,7 +33,6 @@ class PresetProvider extends ChangeNotifier {
       return presets;
     } catch (e) {
       _error = e.toString();
-      debugPrint('Failed to fetch presets: $e');
       if (rethrowErrors) {
         rethrow;
       }

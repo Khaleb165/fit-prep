@@ -64,7 +64,6 @@ class _SignUpPageState extends State<SignUpPage> {
         );
       }
     } catch (e) {
-      debugPrint('Sign-up error: $e');
       if (!context.mounted) {
         return;
       }

@@ -3,6 +3,7 @@ import 'dart:io';
 import 'package:dio/dio.dart';
 import 'package:fit_prep/core/services/remote_plan_service.dart';
 import 'package:fit_prep/data/offline/hive.dart';
+import 'package:fit_prep/data/offline/credential_store.dart';
 import 'package:fit_prep/model/checklist_item.dart';
 import 'package:fit_prep/model/reminder_settings.dart';
 import 'package:fit_prep/model/workout_plan.dart';
@@ -11,6 +12,16 @@ import 'package:hive/hive.dart';
 
 final storage = HiveStorage.instance;
 
+class MemoryCredentialStore implements CredentialStore {
+  String? value;
+  @override
+  Future<String?> read() async => value;
+  @override
+  Future<void> write(String value) async => this.value = value;
+  @override
+  Future<void> delete() async => value = null;
+}
+
 Future<Directory> openTestStorage() async {
   dotenv.loadFromString(envString: 'API_URL=https://example.test');
   final directory =
@@ -18,6 +29,7 @@ Future<Directory> openTestStorage() async {
   Hive.init(directory.path);
   await Hive.openBox('settings_box');
   await Hive.openBox('checklist_box');
+  await storage.initializeCredentials(store: MemoryCredentialStore());
   await signInAs('user-a');
   return directory;
 }
@@ -25,9 +37,8 @@ Future<Directory> openTestStorage() async {
 Future<void> signInAs(String id) async {
   await storage.clearSession();
   await storage.saveUserProfile({'id': id, 'timezone': 'Africa/Accra'});
-  await storage.setToken('test-token');
+  await storage.setTokenPair('test-token', 'test-refresh-token');
   await storage.setUsername(id);
-  await storage.setPassword('test-password');
   await storage.setIsLoggedIn(true);
   storage.notifySessionChanged();
 }

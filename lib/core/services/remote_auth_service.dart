@@ -36,7 +36,7 @@ class RemoteAuthService implements AuthService {
       },
     );
 
-    await _saveAuthSession(response, password: password);
+    await _saveAuthSession(response);
   }
 
   @override
@@ -52,12 +52,20 @@ class RemoteAuthService implements AuthService {
       },
     );
 
-    await _saveAuthSession(response, password: password);
+    await _saveAuthSession(response);
   }
 
   // log out and clear session data
   Future<void> signOut() async {
+    final refreshToken = _storage.getRefreshToken();
     await _storage.clearSession();
+    if (refreshToken != null) {
+      try {
+        await _dioClient.post('/auth/logout', {'refresh_token': refreshToken});
+      } catch (_) {
+        // Local logout remains effective when the server is unreachable.
+      }
+    }
   }
 
   Future<Map<String, dynamic>> _request(
@@ -78,15 +86,16 @@ class RemoteAuthService implements AuthService {
     }
   }
 
-  Future<void> _saveAuthSession(
-    Map<String, dynamic> response, {
-    required String password,
-  }) async {
+  Future<void> _saveAuthSession(Map<String, dynamic> response) async {
     final token = response['token']?.toString();
+    final refreshToken = response['refresh_token'];
     final user = response['user'];
 
     if (token == null || token.isEmpty) {
       throw const AuthException('Server did not return an auth token.');
+    }
+    if (refreshToken is! String || refreshToken.isEmpty) {
+      throw const AuthException('Server did not return a refresh token.');
     }
     if (user is! Map<String, dynamic> ||
         user['id'] is! String ||
@@ -95,8 +104,7 @@ class RemoteAuthService implements AuthService {
     }
 
     await _storage.clearSession();
-    await _storage.setToken(token);
-    await _storage.setPassword(password);
+    await _storage.setTokenPair(token, refreshToken);
 
     await _storage.saveUserProfile(user);
     final username = user['username']?.toString();

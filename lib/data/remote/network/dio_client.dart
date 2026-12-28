@@ -2,6 +2,7 @@ import 'dart:convert';
 
 import 'package:dio/dio.dart';
 import 'package:flutter_dotenv/flutter_dotenv.dart';
+import 'package:flutter/foundation.dart';
 
 import 'dio_exceptions.dart';
 import 'interceptor/token_interceptor.dart';
@@ -21,6 +22,18 @@ class DioClient {
     final serverUrl = dotenv.env['API_URL'] ?? '';
     if (serverUrl.isEmpty) {
       throw Exception('API_URL is missing from .env');
+    }
+    final uri = Uri.tryParse(serverUrl);
+    final localDebug = !kReleaseMode &&
+        uri != null &&
+        (uri.host == 'localhost' ||
+            uri.host == '127.0.0.1' ||
+            uri.host == '10.0.2.2');
+    if (uri == null ||
+        uri.host.isEmpty ||
+        (uri.scheme != 'https' && !(uri.scheme == 'http' && localDebug)) ||
+        uri.userInfo.isNotEmpty) {
+      throw const FormatException('API_URL must use HTTPS.');
     }
 
     _dio = Dio(

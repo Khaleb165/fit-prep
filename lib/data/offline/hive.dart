@@ -7,12 +7,17 @@ import 'package:hive_flutter/hive_flutter.dart';
 import '../../model/checklist_item.dart';
 import '../../model/reminder_settings.dart';
 import '../../model/workout_plan.dart';
+import 'credential_store.dart';
 
 class HiveStorage {
   HiveStorage._();
 
   static final HiveStorage instance = HiveStorage._();
   final ValueNotifier<int> sessionRevision = ValueNotifier<int>(0);
+  CredentialStore _credentials = PlatformCredentialStore();
+  String? _token;
+  String? _refreshToken;
+  Future<void> _credentialWrites = Future.value();
 
   static const String _settingsBoxName = 'settings_box';
   static const String _checklistBoxName = 'checklist_box';
@@ -30,6 +35,74 @@ class HiveStorage {
     await Hive.initFlutter();
     await Hive.openBox(_settingsBoxName);
     await Hive.openBox(_checklistBoxName);
+    await initializeCredentials();
+  }
+
+  @visibleForTesting
+  Future<void> initializeCredentials({CredentialStore? store}) async {
+    _credentials = store ?? PlatformCredentialStore();
+    _token = null;
+    _refreshToken = null;
+    await _credentialWrites;
+    final hasLegacyCredentials = _settingsBox.containsKey(_tokenKey) ||
+        _settingsBox.containsKey(_passwordKey);
+    if (!getIsLoggedIn()) {
+      await _settingsBox.delete(_tokenKey);
+      await _settingsBox.delete(_passwordKey);
+      if (hasLegacyCredentials) await _settingsBox.compact();
+      await _credentials.delete();
+      return;
+    }
+    final saved = await _credentials.read();
+    if (saved != null) {
+      final record = jsonDecode(saved) as Map<String, dynamic>;
+      _token = record['token'] as String?;
+      _refreshToken = record['refresh_token'] as String?;
+      if (record.containsKey('password')) {
+        final migrated =
+            jsonEncode({'token': _token, 'refresh_token': _refreshToken});
+        await _credentials.write(migrated);
+        if (await _credentials.read() != migrated) {
+          throw StateError('Could not remove legacy password.');
+        }
+      }
+    } else {
+      final legacyToken = _settingsBox.get(_tokenKey) as String?;
+      if (legacyToken != null) {
+        final record =
+            jsonEncode({'token': legacyToken, 'refresh_token': null});
+        await _credentials.write(record);
+        if (await _credentials.read() != record) {
+          throw StateError('Could not securely migrate credentials.');
+        }
+        _token = legacyToken;
+      }
+    }
+    await _settingsBox.delete(_tokenKey);
+    await _settingsBox.delete(_passwordKey);
+    // Hive is append-only until compaction; remove old plaintext records too.
+    if (hasLegacyCredentials) await _settingsBox.compact();
+  }
+
+  Future<void> _writeCredentials(String? token, String? refreshToken,
+      {int? expectedRevision}) {
+    final work = _credentialWrites.then((_) async {
+      if (expectedRevision != null &&
+          expectedRevision != sessionRevision.value) {
+        throw StateError('Session changed.');
+      }
+      await _credentials
+          .write(jsonEncode({'token': token, 'refresh_token': refreshToken}));
+      if (expectedRevision != null &&
+          expectedRevision != sessionRevision.value) {
+        throw StateError('Session changed.');
+      }
+      _token = token;
+      _refreshToken = refreshToken;
+    });
+    _credentialWrites =
+        work.then<void>((_) {}, onError: (Object _, StackTrace __) {});
+    return work;
   }
 
   Box get _settingsBox => Hive.box(_settingsBoxName);
@@ -148,12 +221,13 @@ class HiveStorage {
     await _checklistBox.put(_workoutPlansKey, serializedPlans);
   }
 
-  Future<void> setToken(String token) async {
-    await _settingsBox.put(_tokenKey, token);
-  }
+  Future<void> setTokenPair(String token, String refreshToken,
+          {int? expectedRevision}) =>
+      _writeCredentials(token, refreshToken,
+          expectedRevision: expectedRevision);
 
   String? getToken() {
-    return _settingsBox.get(_tokenKey) as String?;
+    return _token;
   }
 
   Future<void> setUsername(String username) async {
@@ -164,13 +238,7 @@ class HiveStorage {
     return _settingsBox.get(_usernameKey) as String?;
   }
 
-  Future<void> setPassword(String password) async {
-    await _settingsBox.put(_passwordKey, password);
-  }
-
-  String? getPassword() {
-    return _settingsBox.get(_passwordKey) as String?;
-  }
+  String? getRefreshToken() => _refreshToken;
 
   Future<void> setIsLoggedIn(bool value) async {
     await _settingsBox.put(_isLoggedInKey, value);
@@ -191,11 +259,19 @@ class HiveStorage {
   // clear all session-related data
   Future<void> clearSession() async {
     // Invalidate in-flight requests before any asynchronous credential writes.
+    notifySessionChanged();
+    _token = null;
+    _refreshToken = null;
     await _settingsBox.put(_isLoggedInKey, false);
     notifySessionChanged();
+    final hasLegacyCredentials = _settingsBox.containsKey(_tokenKey) ||
+        _settingsBox.containsKey(_passwordKey);
     await _settingsBox.delete(_tokenKey);
     await _settingsBox.delete(_usernameKey);
     await _settingsBox.delete(_passwordKey);
+    if (hasLegacyCredentials) await _settingsBox.compact();
+    await _credentialWrites;
+    await _credentials.delete();
     await _settingsBox.delete(_emailKey);
     await _settingsBox.delete('user_id');
     await _settingsBox.delete('user_timezone');

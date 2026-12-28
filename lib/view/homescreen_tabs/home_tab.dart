@@ -82,7 +82,6 @@ class HomeTab extends StatelessWidget {
 
       return presets;
     } catch (error) {
-      debugPrint('Failed to fetch preset card data: $error');
       if (context.mounted) {
         rootNavigator.pop();
         messenger.showSnackBar(

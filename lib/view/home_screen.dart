@@ -6,6 +6,7 @@ import 'package:provider/provider.dart';
 import '../core/services/remote_auth_service.dart';
 import '../core/theme/app_colors.dart';
 import '../core/widgets/gradient_logo_app_bar.dart';
+import '../data/offline/hive.dart';
 import '../view_model/plan_provider.dart';
 import 'homescreen_tabs/home_tab.dart';
 import 'homescreen_tabs/plans_tab.dart';
@@ -27,11 +28,13 @@ class _HomePageState extends State<HomePage> {
   static const int _plansTabIndex = 1;
 
   late int _selectedIndex;
+  bool _leavingSession = false;
   final _authService = RemoteAuthService();
 
   void _openSignIn() {
-    Navigator.of(context).pushReplacement(
+    Navigator.of(context).pushAndRemoveUntil(
       MaterialPageRoute(builder: (context) => const SignInPage()),
+      (_) => false,
     );
   }
 
@@ -39,6 +42,22 @@ class _HomePageState extends State<HomePage> {
   void initState() {
     super.initState();
     _selectedIndex = widget.initialTabIndex;
+    HiveStorage.instance.sessionRevision.addListener(_sessionChanged);
+  }
+
+  void _sessionChanged() {
+    if (!HiveStorage.instance.getIsLoggedIn() && !_leavingSession) {
+      _leavingSession = true;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) _openSignIn();
+      });
+    }
+  }
+
+  @override
+  void dispose() {
+    HiveStorage.instance.sessionRevision.removeListener(_sessionChanged);
+    super.dispose();
   }
 
   void _handleDestinationSelected(int index) {
@@ -75,7 +94,6 @@ class _HomePageState extends State<HomePage> {
               if (!context.mounted) {
                 return;
               }
-              _openSignIn();
             },
           ),
         ],

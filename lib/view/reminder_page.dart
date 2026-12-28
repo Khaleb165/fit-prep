@@ -122,7 +122,6 @@ class _ReminderPageState extends State<ReminderPage> {
           ),
         );
       }
-      debugPrint('Failed to save plan: $error');
     } finally {
       if (mounted) {
         setState(() {

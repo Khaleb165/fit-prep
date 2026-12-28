@@ -1,5 +1,4 @@
 import 'package:dio/dio.dart';
-import 'package:flutter/material.dart';
 
 class DioExceptions implements Exception {
   final String message;
@@ -10,17 +9,16 @@ class DioExceptions implements Exception {
       'Something went wrong on our end. Please try again.';
 
   DioExceptions.fromDioError(DioException dioError)
-      : message = _extractMessage(dioError) {
-    debugPrint('DioExceptions created with message: $message');
-  }
+      : message = _extractMessage(dioError);
 
   static String _extractMessage(DioException error) {
-    debugPrint(
-        'Extracting message from DioException: ${error.type}, ${error.message}');
+    if (error.response?.statusCode != null &&
+        error.response!.statusCode! >= 500) {
+      return _serverErrorMessage;
+    }
     // First, attempt to get the backend 'detail' field
     if (error.response?.data != null) {
       final data = error.response!.data;
-      debugPrint('Error response data: $data');
       if (data is Map<String, dynamic>) {
         if (data.containsKey('detail')) {
           return _messageFromDetail(data['detail']);
@@ -34,11 +32,14 @@ class DioExceptions implements Exception {
         }
       }
       // if response data is a string or other type
-      return data.toString();
+      return _serverErrorMessage;
     }
     // Next, use Dio's own error message if available
-    if (error.message != null && error.message!.isNotEmpty) {
-      return error.message!;
+    if (error.type == DioExceptionType.connectionError ||
+        error.type == DioExceptionType.connectionTimeout ||
+        error.type == DioExceptionType.receiveTimeout ||
+        error.type == DioExceptionType.sendTimeout) {
+      return 'Unable to connect. Please check your connection and try again.';
     }
     // Generic fallback
     return "An unknown error occurred. Please contact support.";
@@ -70,7 +71,6 @@ class DioExceptions implements Exception {
 
   @override
   String toString() {
-    debugPrint('DioExceptions toString called');
     return message;
   }
 }

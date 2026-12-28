@@ -14,12 +14,15 @@ class TokenInterceptor extends Interceptor {
       options.extra['skip_auth_token'] == true ||
       options.path == '/auth/login' ||
       options.path == '/auth/register' ||
+      options.path == '/auth/refresh' ||
+      options.path == '/auth/logout' ||
       options.path == '/presets';
 
   @override
   void onRequest(RequestOptions options, RequestInterceptorHandler handler) {
     if (_isPublic(options)) {
-      options.headers.remove('Authorization');
+      options.headers
+          .removeWhere((key, _) => key.toLowerCase() == 'authorization');
       handler.next(options);
       return;
     }
@@ -71,10 +74,20 @@ class TokenInterceptor extends Interceptor {
         handler.next(err);
         return;
       }
+      if (options.cancelToken?.isCancelled == true || options.data is Stream) {
+        handler.next(err);
+        return;
+      }
       options.extra['auth_retried'] = true;
       options.headers['Authorization'] = 'Bearer ${_storage.getToken()}';
       handler.resolve(await _dio.fetch<dynamic>(options));
     } on DioException catch (error) {
+      if (error.response?.statusCode == 401 &&
+          (error.requestOptions.path == '/auth/refresh' ||
+              error.requestOptions.extra['auth_retried'] == true) &&
+          revision == _storage.sessionRevision.value) {
+        await _storage.clearSession();
+      }
       handler.next(error);
     } catch (_) {
       handler.next(err);
@@ -82,14 +95,16 @@ class TokenInterceptor extends Interceptor {
   }
 
   Future<void> _refreshToken(int revision) async {
-    final username = _storage.getUsername();
-    final password = _storage.getPassword();
-    if (username == null || password == null) {
-      throw StateError('Stored credentials are missing.');
+    final refreshToken = _storage.getRefreshToken();
+    if (refreshToken == null) {
+      if (revision == _storage.sessionRevision.value) {
+        await _storage.clearSession();
+      }
+      throw StateError('Sign in again to renew your session.');
     }
     final response = await _dio.post<dynamic>(
-      '/auth/login',
-      data: {'username': username, 'password': password},
+      '/auth/refresh',
+      data: {'refresh_token': refreshToken},
       options:
           Options(extra: {'skip_auth_token': true, 'skip_auth_refresh': true}),
     );
@@ -98,9 +113,14 @@ class TokenInterceptor extends Interceptor {
     }
     final data = response.data;
     final token = data is Map ? data['token'] : null;
-    if (token is! String || token.isEmpty) {
-      throw const FormatException('Missing auth token.');
+    final nextRefreshToken = data is Map ? data['refresh_token'] : null;
+    if (token is! String ||
+        token.isEmpty ||
+        nextRefreshToken is! String ||
+        nextRefreshToken.isEmpty) {
+      throw const FormatException('Missing token pair.');
     }
-    await _storage.setToken(token);
+    await _storage.setTokenPair(token, nextRefreshToken,
+        expectedRevision: revision);
   }
 }

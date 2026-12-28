@@ -5,9 +5,23 @@ plugins {
     id "dev.flutter.flutter-gradle-plugin"
 }
 
+def keystoreProperties = new Properties()
+def keystorePropertiesFile = rootProject.file('key.properties')
+if (keystorePropertiesFile.exists()) {
+    keystorePropertiesFile.withInputStream { keystoreProperties.load(it) }
+}
+def signingPassword = { String propertyName ->
+    def value = keystoreProperties.getProperty(propertyName)
+    if (value) return value
+    def passwordFile = keystoreProperties.getProperty("${propertyName}File")
+    if (!passwordFile) return null
+    def path = file(passwordFile)
+    return path.isFile() ? path.getText('UTF-8').trim() : null
+}
+
 android {
     namespace = "com.example.fit_prep"
-    compileSdk = 35
+    compileSdk = 36
     ndkVersion = flutter.ndkVersion
 
     compileOptions {
@@ -21,8 +35,7 @@ android {
     }
 
     defaultConfig {
-        // TODO: Specify your own unique Application ID (https://developer.android.com/studio/build/application-id.html).
-        applicationId = "com.example.fit_prep"
+        applicationId = "com.app.fitprep"
         // You can update the following values to match your application needs.
         // For more information, see: https://flutter.dev/to/review-gradle-config.
         minSdkVersion = flutter.minSdkVersion
@@ -32,11 +45,37 @@ android {
         versionName = flutter.versionName
     }
 
+    signingConfigs {
+        release {
+            def path = keystoreProperties.getProperty('storeFile')
+            if (path) storeFile = file(path)
+            storePassword = signingPassword('storePassword')
+            keyAlias = keystoreProperties.getProperty('keyAlias')
+            keyPassword = signingPassword('keyPassword')
+        }
+    }
+
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.debug
+            signingConfig = signingConfigs.release
+        }
+    }
+}
+
+gradle.taskGraph.whenReady { graph ->
+    def buildsRelease = graph.allTasks.any { task ->
+        task.project == project &&
+            task.name ==~ /(?i)^(assemble|bundle|package|install|validateSigning).*release.*/
+    }
+    if (buildsRelease) {
+        def config = android.signingConfigs.release
+        if (!keystorePropertiesFile.isFile() || !config.storeFile ||
+            !config.keyAlias?.trim() || !config.storePassword?.trim() ||
+            !config.keyPassword?.trim()) {
+            throw new GradleException('Release signing requires a keystore, alias, and passwords in android/key.properties or referenced password files. See android/README.md.')
+        }
+        if (!file(keystoreProperties.getProperty('storeFile')).isFile()) {
+            throw new GradleException('The release keystore configured in android/key.properties was not found.')
         }
     }
 }

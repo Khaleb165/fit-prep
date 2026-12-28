@@ -57,7 +57,6 @@ class _SignInPageState extends State<SignInPage> {
         );
       }
     } catch (e) {
-      debugPrint('Sign-in error: $e');
       if (!context.mounted) {
         return;
       }
