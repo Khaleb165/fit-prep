@@ -52,6 +52,7 @@ class PlanProvider extends ChangeNotifier with WidgetsBindingObserver {
   Future<void> _writes = Future.value();
   Future<void> _notifications = Future.value();
   final Set<String> _notifiedIds = {};
+  final Map<String, String> _notificationSnapshots = {};
   Timer? _midnightTimer;
   Timer? _syncTimer;
   DateTime? _lastSyncedAt;
@@ -148,7 +149,8 @@ class PlanProvider extends ChangeNotifier with WidgetsBindingObserver {
           _pending
             ..clear()
             ..addAll(oldPending);
-          _syncError = 'Could not save changes on this device. Please try again.';
+          _syncError =
+              'Could not save changes on this device. Please try again.';
           notifyListeners();
         }
         rethrow;
@@ -167,18 +169,36 @@ class PlanProvider extends ChangeNotifier with WidgetsBindingObserver {
     _notifications = _notifications.then((_) async {
       if (!_current(generation)) return;
       final plans = List<WorkoutPlan>.from(_plans);
+      final ids = plans.map((p) => p.id).toSet();
+      final removed = _notifiedIds.difference(ids);
+      final changed = plans.where((plan) {
+        final snapshot = jsonEncode({
+          'settings': plan.reminderSettings.toMap(),
+          'items': plan.items.map((item) => item.toMap()).toList(),
+        });
+        return _notificationSnapshots[plan.id] != snapshot;
+      }).toList();
+      if (changed.isEmpty && removed.isEmpty) return;
       if (_notificationOverride != null) {
         await _notificationOverride(plans);
-        return;
-      }
-      final ids = plans.map((p) => p.id).toSet();
-      for (final id in _notifiedIds.difference(ids)) {
-        await NotificationService.instance.cancelPlanNotifications(id);
+      } else {
+        for (final id in removed) {
+          await NotificationService.instance.cancelPlanNotifications(id);
+        }
+        await NotificationService.instance.syncPlans(changed);
       }
       _notifiedIds
         ..clear()
         ..addAll(ids);
-      await NotificationService.instance.syncPlans(plans);
+      for (final id in removed) {
+        _notificationSnapshots.remove(id);
+      }
+      for (final plan in changed) {
+        _notificationSnapshots[plan.id] = jsonEncode({
+          'settings': plan.reminderSettings.toMap(),
+          'items': plan.items.map((item) => item.toMap()).toList(),
+        });
+      }
     }).catchError((Object _) {});
   }
 

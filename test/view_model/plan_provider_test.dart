@@ -14,12 +14,14 @@ void main() {
   late FakePlanService remote;
   late DateTime now;
   final providers = <PlanProvider>[];
-  PlanProvider createProvider() {
+  PlanProvider createProvider({
+    Future<void> Function(List<WorkoutPlan>)? notifications,
+  }) {
     final provider = PlanProvider(
       storage: storage,
       remotePlanService: remote,
       clock: () => now,
-      syncNotifications: (_) async {},
+      syncNotifications: notifications ?? (_) async {},
       autoSync: false,
     );
     providers.add(provider);
@@ -214,5 +216,34 @@ void main() {
     final provider = createProvider();
     await provider.refreshFromBackend();
     expect(provider.plans, isEmpty);
+  });
+
+  test('unchanged refreshes do not reschedule reminders, but edits do',
+      () async {
+    final calls = <List<WorkoutPlan>>[];
+    final provider = createProvider(notifications: (plans) async {
+      calls.add(List.of(plans));
+    });
+    await Future<void>.delayed(Duration.zero);
+    expect(calls, hasLength(1));
+    await provider.refreshFromBackend();
+    await Future<void>.delayed(Duration.zero);
+    expect(calls, hasLength(1));
+    await provider.togglePlanItem('plan-1', 'water');
+    await Future<void>.delayed(Duration.zero);
+    expect(calls, hasLength(2));
+    expect(calls.last.single.items.single.isChecked, isTrue);
+  });
+
+  test('failed notification scheduling is retried on refresh', () async {
+    var calls = 0;
+    final provider = createProvider(notifications: (_) async {
+      calls++;
+      if (calls == 1) throw StateError('scheduling failed');
+    });
+    await Future<void>.delayed(Duration.zero);
+    await provider.refreshFromBackend();
+    await Future<void>.delayed(Duration.zero);
+    expect(calls, 2);
   });
 }

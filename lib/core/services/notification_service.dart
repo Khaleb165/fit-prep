@@ -74,13 +74,8 @@ class NotificationService {
   }
 
   Future<void> schedulePlanNotifications(WorkoutPlan plan) async {
-    try {
-      await cancelPlanNotifications(plan.id);
-      await _scheduleWorkoutReminder(plan);
-      await _schedulePackingReminder(plan);
-    } catch (_) {
-      // Scheduling should fail softly so the rest of the app keeps working.
-    }
+    await _scheduleWorkoutReminder(plan);
+    await _schedulePackingReminder(plan);
   }
 
   Future<void> cancelPlanNotifications(String planId) async {
@@ -298,6 +293,7 @@ class NotificationService {
       androidScheduleMode: canScheduleExact
           ? AndroidScheduleMode.exactAllowWhileIdle
           : AndroidScheduleMode.inexactAllowWhileIdle,
+      matchDateTimeComponents: DateTimeComponents.time,
     );
   }
 
