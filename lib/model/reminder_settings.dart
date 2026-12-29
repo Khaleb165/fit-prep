@@ -8,24 +8,32 @@ class ReminderSettings {
     this.hour = 7,
     this.minute = 0,
     this.remindBefore = true,
+    this.workoutDays = const [1, 2, 3, 4, 5, 6, 7],
+    this.skipDates = const [],
   });
 
   final int selectedPeriodIndex;
   final int hour;
   final int minute;
   final bool remindBefore;
+  final List<int> workoutDays;
+  final List<String> skipDates;
 
   ReminderSettings copyWith({
     int? selectedPeriodIndex,
     int? hour,
     int? minute,
     bool? remindBefore,
+    List<int>? workoutDays,
+    List<String>? skipDates,
   }) {
     return ReminderSettings(
       selectedPeriodIndex: selectedPeriodIndex ?? this.selectedPeriodIndex,
       hour: hour ?? this.hour,
       minute: minute ?? this.minute,
       remindBefore: remindBefore ?? this.remindBefore,
+      workoutDays: workoutDays ?? this.workoutDays,
+      skipDates: skipDates ?? this.skipDates,
     );
   }
 
@@ -35,6 +43,8 @@ class ReminderSettings {
       'hour': hour,
       'minute': minute,
       'remindBefore': remindBefore,
+      'workoutDays': workoutDays,
+      'skipDates': skipDates,
     };
   }
 
@@ -52,7 +62,17 @@ class ReminderSettings {
           ),
       minute: map['minute'] as int? ?? int.parse(minutes[legacyMinuteIndex]),
       remindBefore: map['remindBefore'] as bool? ?? true,
+      workoutDays: (map['workoutDays'] as List?)?.cast<int>() ??
+          const [1, 2, 3, 4, 5, 6, 7],
+      skipDates: (map['skipDates'] as List?)?.cast<String>() ?? const [],
     );
+  }
+
+  String get scheduleLabel {
+    if (workoutDays.isEmpty) return 'Reminders paused';
+    if (workoutDays.length == 7) return 'Every day';
+    const labels = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+    return workoutDays.map((day) => labels[day - 1]).join(', ');
   }
 
   String get periodLabel => periods[selectedPeriodIndex];

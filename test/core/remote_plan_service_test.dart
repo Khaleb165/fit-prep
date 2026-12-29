@@ -27,6 +27,19 @@ void main() {
         throwsA(isA<FormatException>()));
   });
 
+  test('update without schedule acknowledgement is rejected', () async {
+    final plan = testPlan();
+    final oldResponse = {...plan.toApiJson()}
+      ..remove('workout_days')
+      ..remove('skip_dates');
+    final client = RecordingClient()
+      ..result = {
+        'plan': {...oldResponse, 'id': plan.id, 'revision': 1}
+      };
+    await expectLater(RemotePlanService(dioClient: client).updatePlan(plan),
+        throwsA(isA<FormatException>()));
+  });
+
   test('malformed fetch fails instead of clearing a saved list', () async {
     final client = RecordingClient()..result = {'message': 'not plans'};
     await expectLater(RemotePlanService(dioClient: client).fetchPlans(),

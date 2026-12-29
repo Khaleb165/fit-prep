@@ -36,6 +36,8 @@ void main() {
       'gym_session': 'evening',
       'packing_time': '18:05',
       'reminder': 'one_hour_before',
+      'workout_days': [1, 2, 3, 4, 5, 6, 7],
+      'skip_dates': <String>[],
     });
   });
 
@@ -71,5 +73,19 @@ void main() {
     expect(plan.reminderSettings.hour, 7);
     expect(plan.reminderSettings.minute, 30);
     expect(plan.reminderSettings.remindBefore, isTrue);
+  });
+  test('round trips schedule through API including paused days', () {
+    final plan = WorkoutPlan.fromApiJson({
+      'id': 'p',
+      'title': 'Plan',
+      'items': [],
+      'gym_session': 'morning',
+      'packing_time': '07:00',
+      'reminder': 'on_time',
+      'workout_days': <int>[],
+      'skip_dates': ['2026-12-25'],
+    });
+    expect(plan.reminderSettings.workoutDays, isEmpty);
+    expect(plan.toApiJson()['skip_dates'], ['2026-12-25']);
   });
 }

@@ -4,9 +4,9 @@ import 'package:timezone/data/latest_all.dart' as tz;
 import 'package:timezone/timezone.dart' as tz;
 
 import '../../model/checklist_item.dart';
-import '../../model/reminder_settings.dart';
 import '../../model/workout_plan.dart';
 import '../theme/app_colors.dart';
+import 'reminder_schedule.dart';
 
 class NotificationService {
   NotificationService._();
@@ -73,25 +73,122 @@ class NotificationService {
     }
   }
 
-  Future<void> schedulePlanNotifications(WorkoutPlan plan) async {
-    await _scheduleWorkoutReminder(plan);
-    await _schedulePackingReminder(plan);
-  }
+  static const _scheduledPrefix = 'fit-prep-reminder:';
+  static const _maxScheduledNotifications = 60;
 
   Future<void> cancelPlanNotifications(String planId) async {
+    for (final request in await _plugin.pendingNotificationRequests()) {
+      if (request.payload?.startsWith('$_scheduledPrefix$planId:') ?? false) {
+        await _plugin.cancel(id: request.id);
+      }
+    }
+    await _cancelLegacy(planId);
+  }
+
+  Future<void> _cancelLegacy(String planId) async {
+    await _plugin.cancel(id: _reminderNotificationId(planId));
+    await _plugin.cancel(id: _packingNotificationId(planId));
+    await _plugin.cancel(id: _forgotPackingNotificationId(planId));
+  }
+
+  /// iOS permits only a limited number of pending requests. Rebuild the nearest
+  /// 60 across all plans on launch, resume, midnight and schedule changes.
+  Future<void> syncPlans(List<WorkoutPlan> plans,
+      {required String timezone}) async {
+    if (!_isInitialized) await init();
+    tz.Location location;
     try {
-      await _plugin.cancel(id: _reminderNotificationId(planId));
-      await _plugin.cancel(id: _packingNotificationId(planId));
-      await _plugin.cancel(id: _forgotPackingNotificationId(planId));
+      location = tz.getLocation(timezone);
     } catch (_) {
-      // Ignore cancellation failures from stale or missing notifications.
+      location = tz.UTC;
+    }
+    final now = DateTime.now();
+    final candidates = <_ScheduledReminder>[];
+    final localNow = tz.TZDateTime.from(now, location);
+    final today =
+        '${localNow.year.toString().padLeft(4, '0')}-${localNow.month.toString().padLeft(2, '0')}-${localNow.day.toString().padLeft(2, '0')}';
+    for (final plan in plans) {
+      for (final occurrence in upcomingReminderOccurrences(
+          settings: plan.reminderSettings, location: location, now: now)) {
+        final when = occurrence.reminderAt;
+        final unchecked = occurrence.workoutDate == today
+            ? plan.items.where((item) => !item.isChecked).toList()
+            : plan.items;
+        final settings = plan.reminderSettings;
+        if (when.isAfter(now)) {
+          candidates.add(_ScheduledReminder(
+              plan.id,
+              occurrence.workoutDate,
+              0,
+              when,
+              'Gym reminder',
+              settings.remindBefore
+                  ? 'Your ${settings.periodLabel.toLowerCase()} workout is in 1 hour.'
+                  : 'It is time for your ${settings.periodLabel.toLowerCase()} workout.'));
+          if (unchecked.isNotEmpty) {
+            candidates.add(_ScheduledReminder(
+                plan.id,
+                occurrence.workoutDate,
+                1,
+                when,
+                'Pack your gym bag',
+                _packingReminderBody(
+                    uncheckedItems: unchecked,
+                    totalItemCount: plan.items.length)));
+          }
+        }
+        final followUp = when.add(const Duration(minutes: 90));
+        if (unchecked.isNotEmpty && followUp.isAfter(now)) {
+          candidates.add(_ScheduledReminder(
+              plan.id,
+              occurrence.workoutDate,
+              3,
+              followUp,
+              'Packing reminder',
+              _formatForgottenItemsMessage(unchecked)));
+        }
+      }
+    }
+    candidates.sort((a, b) {
+      final byTime = a.when.compareTo(b.when);
+      return byTime != 0 ? byTime : a.key.compareTo(b.key);
+    });
+    for (final request in await _plugin.pendingNotificationRequests()) {
+      if (request.payload?.startsWith(_scheduledPrefix) ?? false) {
+        await _plugin.cancel(id: request.id);
+      }
+    }
+    for (final plan in plans) {
+      await _cancelLegacy(plan.id);
+    }
+    final canScheduleExact = await _canScheduleExactAlarms();
+    final usedIds = <int>{};
+    for (final reminder in candidates.take(_maxScheduledNotifications)) {
+      var id = _stableId(reminder.key);
+      while (!usedIds.add(id)) {
+        id = (id + 1) & 0x7fffffff;
+      }
+      await _plugin.zonedSchedule(
+        id: id,
+        title: reminder.title,
+        body: reminder.body,
+        scheduledDate: reminder.when,
+        payload:
+            '$_scheduledPrefix${reminder.planId}:${reminder.workoutDate}:${reminder.kind}',
+        notificationDetails: _notificationDetails(),
+        androidScheduleMode: canScheduleExact
+            ? AndroidScheduleMode.exactAllowWhileIdle
+            : AndroidScheduleMode.inexactAllowWhileIdle,
+      );
     }
   }
 
-  Future<void> syncPlans(List<WorkoutPlan> plans) async {
-    for (final WorkoutPlan plan in plans) {
-      await schedulePlanNotifications(plan);
+  int _stableId(String value) {
+    var hash = 0x811c9dc5;
+    for (final unit in value.codeUnits) {
+      hash = ((hash ^ unit) * 0x01000193) & 0x7fffffff;
     }
+    return hash;
   }
 
   Future<bool> _canScheduleExactAlarms() async {
@@ -127,58 +224,6 @@ class NotificationService {
         );
   }
 
-  Future<void> _scheduleWorkoutReminder(WorkoutPlan plan) async {
-    final ReminderSettings settings = plan.reminderSettings;
-    final tz.TZDateTime scheduledDate = _nextReminderDate(settings);
-
-    final bool canScheduleExact = await _canScheduleExactAlarms();
-
-    await _plugin.zonedSchedule(
-      id: _reminderNotificationId(plan.id),
-      title: 'Gym reminder',
-      body: settings.remindBefore
-          ? 'Your ${settings.periodLabel.toLowerCase()} workout is in 1 hour.'
-          : 'It is time for your ${settings.periodLabel.toLowerCase()} workout.',
-      scheduledDate: scheduledDate,
-      notificationDetails: _notificationDetails(),
-      androidScheduleMode: canScheduleExact
-          ? AndroidScheduleMode.exactAllowWhileIdle
-          : AndroidScheduleMode.inexactAllowWhileIdle,
-      matchDateTimeComponents: DateTimeComponents.time,
-    );
-  }
-
-  Future<void> _schedulePackingReminder(WorkoutPlan plan) async {
-    final List<ChecklistItem> uncheckedItems =
-        plan.items.where((item) => !item.isChecked).toList();
-
-    if (uncheckedItems.isEmpty) {
-      await _plugin.cancel(id: _packingNotificationId(plan.id));
-      await _plugin.cancel(id: _forgotPackingNotificationId(plan.id));
-      return;
-    }
-
-    final bool canScheduleExact = await _canScheduleExactAlarms();
-
-    await _plugin.zonedSchedule(
-      id: _packingNotificationId(plan.id),
-      title: 'Pack your gym bag',
-      body: _packingReminderBody(
-        uncheckedItems: uncheckedItems,
-        totalItemCount: plan.items.length,
-      ),
-      scheduledDate: _nextReminderDate(plan.reminderSettings),
-      notificationDetails: _notificationDetails(),
-      androidScheduleMode: canScheduleExact
-          ? AndroidScheduleMode.exactAllowWhileIdle
-          : AndroidScheduleMode.inexactAllowWhileIdle,
-      matchDateTimeComponents: DateTimeComponents.time,
-    );
-
-    // Schedule follow-up notification for forgotten items 90 minutes after packing reminder
-    await _scheduleForgottenItemsNotification(plan, uncheckedItems);
-  }
-
   NotificationDetails _notificationDetails() {
     const AndroidNotificationDetails androidDetails =
         AndroidNotificationDetails(
@@ -200,26 +245,6 @@ class NotificationService {
       android: androidDetails,
       iOS: iosDetails,
     );
-  }
-
-  tz.TZDateTime _nextReminderDate(ReminderSettings settings) {
-    DateTime reminderTime = DateTime(
-      DateTime.now().year,
-      DateTime.now().month,
-      DateTime.now().day,
-      settings.hour,
-      settings.minute,
-    );
-
-    if (settings.remindBefore) {
-      reminderTime = reminderTime.subtract(const Duration(hours: 1));
-    }
-
-    if (!reminderTime.isAfter(DateTime.now())) {
-      reminderTime = reminderTime.add(const Duration(days: 1));
-    }
-
-    return tz.TZDateTime.from(reminderTime, tz.local);
   }
 
   String _packingReminderBody({
@@ -267,36 +292,6 @@ class NotificationService {
 
   int _baseNotificationId(String planId) => planId.hashCode.abs() * 10;
 
-  Future<void> _scheduleForgottenItemsNotification(
-    WorkoutPlan plan,
-    List<ChecklistItem> uncheckedItems,
-  ) async {
-    final ReminderSettings settings = plan.reminderSettings;
-    final tz.TZDateTime packingReminderTime = _nextReminderDate(settings);
-    final tz.TZDateTime followUpTime =
-        packingReminderTime.add(const Duration(minutes: 90));
-
-    if (uncheckedItems.isEmpty) {
-      return;
-    }
-
-    final String notificationBody =
-        _formatForgottenItemsMessage(uncheckedItems);
-    final bool canScheduleExact = await _canScheduleExactAlarms();
-
-    await _plugin.zonedSchedule(
-      id: _forgotPackingNotificationId(plan.id),
-      title: 'Packing reminder',
-      body: notificationBody,
-      scheduledDate: followUpTime,
-      notificationDetails: _notificationDetails(),
-      androidScheduleMode: canScheduleExact
-          ? AndroidScheduleMode.exactAllowWhileIdle
-          : AndroidScheduleMode.inexactAllowWhileIdle,
-      matchDateTimeComponents: DateTimeComponents.time,
-    );
-  }
-
   String _formatForgottenItemsMessage(List<ChecklistItem> uncheckedItems) {
     final List<String> itemTitles =
         uncheckedItems.map((item) => item.title).toList();
@@ -308,4 +303,16 @@ class NotificationService {
     final String items = itemTitles.join(', ');
     return 'You forgot: $items.';
   }
+}
+
+class _ScheduledReminder {
+  const _ScheduledReminder(this.planId, this.workoutDate, this.kind, this.when,
+      this.title, this.body);
+  final String planId;
+  final String workoutDate;
+  final int kind;
+  final tz.TZDateTime when;
+  final String title;
+  final String body;
+  String get key => '$planId:$workoutDate:$kind';
 }

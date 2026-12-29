@@ -2,6 +2,7 @@ import 'dart:async';
 import 'dart:io';
 
 import 'package:fit_prep/model/workout_plan.dart';
+import 'package:fit_prep/model/reminder_settings.dart';
 import 'package:fit_prep/view_model/plan_provider.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:hive/hive.dart';
@@ -85,6 +86,31 @@ void main() {
     await restored.refreshFromBackend();
     expect(restored.pendingCount, 0);
     expect(remote.serverPlans.single.items.single.isChecked, isTrue);
+  });
+
+  test('paused schedule and skip dates survive offline restart and sync',
+      () async {
+    final provider = createProvider();
+    remote.onUpdate = (_) async => throw StateError('offline');
+    await provider.updatePlanReminder('plan-1',
+        const ReminderSettings(workoutDays: [], skipDates: ['2026-12-25']));
+    await provider.refreshFromBackend();
+    provider.dispose();
+    providers.remove(provider);
+    await Hive.close();
+    Hive.init(directory.path);
+    await Hive.openBox('settings_box');
+    await Hive.openBox('checklist_box');
+    final restored = createProvider();
+    expect(restored.plans.single.reminderSettings.workoutDays, isEmpty);
+    expect(restored.plans.single.reminderSettings.skipDates, ['2026-12-25']);
+    expect(restored.pendingCount, 1);
+    remote.onUpdate = null;
+    await restored.refreshFromBackend();
+    expect(restored.pendingCount, 0);
+    expect(remote.serverPlans.single.reminderSettings.workoutDays, isEmpty);
+    expect(
+        remote.serverPlans.single.reminderSettings.skipDates, ['2026-12-25']);
   });
 
   test('a deletion stays hidden while offline and after restart', () async {

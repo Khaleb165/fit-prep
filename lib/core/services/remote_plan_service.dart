@@ -39,6 +39,7 @@ class RemotePlanService {
     final response =
         await _dioClient.planRequest('POST', '/plans', data: plan.toApiJson());
     final json = _planJsonFrom(response);
+    _validateScheduleAcknowledgement(json);
     return WorkoutPlan.fromApiJson(json, localFallback: plan);
   }
 
@@ -49,6 +50,7 @@ class RemotePlanService {
       'expected_revision': plan.revision,
     });
     final json = _planJsonFrom(response);
+    _validateScheduleAcknowledgement(json);
     return WorkoutPlan.fromApiJson(json, localFallback: plan);
   }
 
@@ -91,6 +93,18 @@ class RemotePlanService {
           'Server did not return a versioned, dated plan.');
     }
     return Map<String, dynamic>.from(raw);
+  }
+
+  void _validateScheduleAcknowledgement(Map<String, dynamic> json) {
+    final days = json['workout_days'];
+    final dates = json['skip_dates'];
+    if (days is! List ||
+        days.any((day) => day is! int || day < 1 || day > 7) ||
+        dates is! List ||
+        dates.any((date) => date is! String)) {
+      throw const FormatException(
+          'Server did not acknowledge the reminder schedule.');
+    }
   }
 
   WorkoutPlan? _localPlanById(List<WorkoutPlan> plans, String? id) {

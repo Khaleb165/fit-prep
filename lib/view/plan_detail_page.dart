@@ -8,6 +8,7 @@ import '../core/widgets/checklist_tile.dart';
 import '../core/widgets/delete_background.dart';
 import '../core/widgets/gradient_logo_app_bar.dart';
 import '../core/widgets/reminder_card.dart';
+import '../core/widgets/reminder_schedule_editor.dart';
 import '../model/checklist_item.dart';
 import '../model/reminder_settings.dart';
 import '../model/workout_plan.dart';
@@ -28,6 +29,7 @@ class PlanDetailPage extends StatelessWidget {
     int selectedPeriodIndex = plan.reminderSettings.selectedPeriodIndex;
     TimeOfDay selectedTime = plan.reminderSettings.timeOfDay;
     bool remindBefore = plan.reminderSettings.remindBefore;
+    var schedule = plan.reminderSettings;
 
     final ReminderSettings? updatedSettings =
         await showDialog<ReminderSettings>(
@@ -106,6 +108,11 @@ class PlanDetailPage extends StatelessWidget {
                       ),
                     ),
                     SizedBox(height: getProportionateScreenHeight(10)),
+                    ReminderScheduleEditor(
+                      settings: schedule,
+                      onChanged: (settings) =>
+                          setState(() => schedule = settings),
+                    ),
                     SwitchListTile(
                       contentPadding: EdgeInsets.zero,
                       title: const Text('Reminder: 1 hour before'),
@@ -127,7 +134,7 @@ class PlanDetailPage extends StatelessWidget {
                 ElevatedButton(
                   onPressed: () {
                     Navigator.of(context).pop(
-                      ReminderSettings(
+                      schedule.copyWith(
                         selectedPeriodIndex: selectedPeriodIndex,
                         hour: selectedTime.hour,
                         minute: selectedTime.minute,
@@ -200,6 +207,11 @@ class PlanDetailPage extends StatelessWidget {
                 ReminderCard(
                   plan: currentPlan,
                   onTap: () => _showReminderDialog(context, currentPlan),
+                ),
+                Padding(
+                  padding: const EdgeInsets.only(top: 8),
+                  child: Text(
+                      '${currentPlan.reminderSettings.scheduleLabel} · ${currentPlan.reminderSettings.skipDates.length} skipped dates'),
                 ),
                 SizedBox(height: getProportionateScreenHeight(18)),
                 if (provider.syncError != null || provider.pendingCount > 0)

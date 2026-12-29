@@ -52,6 +52,7 @@ class PlanProvider extends ChangeNotifier with WidgetsBindingObserver {
   Future<void> _writes = Future.value();
   Future<void> _notifications = Future.value();
   final Set<String> _notifiedIds = {};
+  bool _notificationsInitialized = false;
   final Map<String, String> _notificationSnapshots = {};
   Timer? _midnightTimer;
   Timer? _syncTimer;
@@ -118,6 +119,7 @@ class PlanProvider extends ChangeNotifier with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     _foreground = state == AppLifecycleState.resumed;
     if (_foreground) {
+      _scheduleNotifications(force: true);
       unawaited(checkDailyReset());
       unawaited(refreshFromBackend(onlyIfStale: true));
     } else {
@@ -164,7 +166,7 @@ class PlanProvider extends ChangeNotifier with WidgetsBindingObserver {
     return work;
   }
 
-  void _scheduleNotifications() {
+  void _scheduleNotifications({bool force = false}) {
     final generation = _generation;
     _notifications = _notifications.then((_) async {
       if (!_current(generation)) return;
@@ -178,15 +180,22 @@ class PlanProvider extends ChangeNotifier with WidgetsBindingObserver {
         });
         return _notificationSnapshots[plan.id] != snapshot;
       }).toList();
-      if (changed.isEmpty && removed.isEmpty) return;
+      if (!force &&
+          _notificationsInitialized &&
+          changed.isEmpty &&
+          removed.isEmpty) {
+        return;
+      }
       if (_notificationOverride != null) {
         await _notificationOverride(plans);
       } else {
         for (final id in removed) {
           await NotificationService.instance.cancelPlanNotifications(id);
         }
-        await NotificationService.instance.syncPlans(changed);
+        await NotificationService.instance
+            .syncPlans(plans, timezone: _storage.getUserTimezone());
       }
+      _notificationsInitialized = true;
       _notifiedIds
         ..clear()
         ..addAll(ids);
@@ -206,6 +215,7 @@ class PlanProvider extends ChangeNotifier with WidgetsBindingObserver {
     _midnightTimer?.cancel();
     if (_disposed || !_foreground || _owner == null) return;
     _midnightTimer = Timer(_calendar.untilMidnight(_clock()), () {
+      _scheduleNotifications(force: true);
       unawaited(checkDailyReset());
     });
   }

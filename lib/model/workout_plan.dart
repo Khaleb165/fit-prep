@@ -68,6 +68,8 @@ class WorkoutPlan {
       'gym_session': _gymSessionFor(reminderSettings.selectedPeriodIndex),
       'packing_time': _packingTimeFor(reminderSettings),
       'reminder': reminderSettings.remindBefore ? 'one_hour_before' : 'on_time',
+      'workout_days': reminderSettings.workoutDays,
+      'skip_dates': reminderSettings.skipDates,
       if (lastChecklistResetKey != null)
         'completion_date': lastChecklistResetKey,
     };
@@ -156,6 +158,12 @@ class WorkoutPlan {
       minute: timeParts.length == 2
           ? int.tryParse(timeParts[1]) ?? fallback?.minute ?? 0
           : fallback?.minute ?? 0,
+      workoutDays: (json['workout_days'] as List?)?.cast<int>() ??
+          fallback?.workoutDays ??
+          const [1, 2, 3, 4, 5, 6, 7],
+      skipDates: (json['skip_dates'] as List?)?.cast<String>() ??
+          fallback?.skipDates ??
+          const [],
       remindBefore: switch (json['reminder']?.toString()) {
         'one_hour_before' => true,
         'on_time' => false,

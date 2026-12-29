@@ -6,6 +6,8 @@ import '../core/theme/app_colors.dart';
 import '../core/utils/utils.dart';
 import '../core/widgets/gradient_logo_app_bar.dart';
 import '../core/widgets/reminder_period_selector.dart';
+import '../core/widgets/reminder_schedule_editor.dart';
+import '../model/reminder_settings.dart';
 import '../model/workout_plan.dart';
 import '../view_model/checklist_provider.dart';
 import '../view_model/plan_provider.dart';
@@ -26,6 +28,8 @@ class _ReminderPageState extends State<ReminderPage> {
   int _selectedPeriodIndex = 0;
   TimeOfDay _selectedTime = const TimeOfDay(hour: 7, minute: 0);
   bool _remindBefore = true;
+  List<int> _workoutDays = const [1, 2, 3, 4, 5, 6, 7];
+  List<String> _skipDates = const [];
 
   @override
   void didChangeDependencies() {
@@ -39,6 +43,8 @@ class _ReminderPageState extends State<ReminderPage> {
     _selectedPeriodIndex = reminderDraft.selectedPeriodIndex;
     _selectedTime = reminderDraft.timeOfDay;
     _remindBefore = reminderDraft.remindBefore;
+    _workoutDays = reminderDraft.workoutDays;
+    _skipDates = reminderDraft.skipDates;
     _didLoadInitialState = true;
   }
 
@@ -49,6 +55,8 @@ class _ReminderPageState extends State<ReminderPage> {
         hour: _selectedTime.hour,
         minute: _selectedTime.minute,
         remindBefore: _remindBefore,
+        workoutDays: _workoutDays,
+        skipDates: _skipDates,
       ),
     );
   }
@@ -290,6 +298,18 @@ class _ReminderPageState extends State<ReminderPage> {
                             ),
                           ],
                         ),
+                      ),
+                      const SizedBox(height: 18),
+                      ReminderScheduleEditor(
+                        settings: ReminderSettings(
+                            workoutDays: _workoutDays, skipDates: _skipDates),
+                        onChanged: (settings) {
+                          setState(() {
+                            _workoutDays = settings.workoutDays;
+                            _skipDates = settings.skipDates;
+                          });
+                          _persistDraft();
+                        },
                       ),
                       if (latestPlan != null) ...[
                         SizedBox(height: getProportionateScreenHeight(18)),
