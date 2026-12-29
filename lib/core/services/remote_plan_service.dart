@@ -54,9 +54,11 @@ class RemotePlanService {
     return WorkoutPlan.fromApiJson(json, localFallback: plan);
   }
 
-  Future<void> deletePlan(String planId) async {
+  Future<void> deletePlan(String planId,
+      {required int expectedRevision}) async {
     try {
-      await _dioClient.planRequest('DELETE', '/plans/$planId');
+      await _dioClient.planRequest(
+          'DELETE', '/plans/$planId?expected_revision=$expectedRevision');
     } on DioException catch (error) {
       if (error.response?.statusCode != 404) rethrow;
     }

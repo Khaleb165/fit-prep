@@ -106,8 +106,13 @@ class FakePlanService extends RemotePlanService {
       serverPlans.isEmpty ? null : serverPlans.first;
 
   @override
-  Future<void> deletePlan(String planId) async {
+  Future<void> deletePlan(String planId,
+      {required int expectedRevision}) async {
     if (onDelete != null) return onDelete!(planId);
+    final matching = serverPlans.where((p) => p.id == planId);
+    if (matching.isNotEmpty && matching.first.revision != expectedRevision) {
+      throw statusError(409);
+    }
     serverPlans.removeWhere((p) => p.id == planId);
   }
 }

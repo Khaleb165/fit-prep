@@ -128,6 +128,33 @@ void main() {
     expect(restored.pendingCount, 0);
   });
 
+  test('stale offline deletion asks for review instead of deleting newer plan',
+      () async {
+    final provider = createProvider();
+    await provider.deletePlan('plan-1');
+    remote.serverPlans = [
+      remote.serverPlans.single
+          .copyWith(revision: 1, title: 'Changed elsewhere')
+    ];
+    await provider.refreshFromBackend();
+    expect(remote.serverPlans, hasLength(1));
+    expect(provider.isDeletionConflict('plan-1'), isTrue);
+    await provider.resolveConflict('plan-1', keepLocal: false);
+    expect(provider.plans.single.title, 'Changed elsewhere');
+    expect(provider.pendingCount, 0);
+  });
+
+  test('confirming a deletion conflict uses the latest revision', () async {
+    final provider = createProvider();
+    await provider.deletePlan('plan-1');
+    remote.serverPlans = [remote.serverPlans.single.copyWith(revision: 1)];
+    await provider.refreshFromBackend();
+    await provider.resolveConflict('plan-1', keepLocal: true);
+    await provider.refreshFromBackend();
+    expect(remote.serverPlans, isEmpty);
+    expect(provider.pendingCount, 0);
+  });
+
   test('GET in flight cannot overwrite a newly saved edit', () async {
     final fetched = Completer<void>();
     final response = Completer<List<WorkoutPlan>>();

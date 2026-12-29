@@ -66,6 +66,8 @@ class PlanProvider extends ChangeNotifier with WidgetsBindingObserver {
   String? get syncError => _syncError;
   int get pendingCount => _pending.length;
   Map<String, WorkoutPlan?> get conflicts => Map.unmodifiable(_conflicts);
+  bool isDeletionConflict(String id) =>
+      _pending[id]?.plan == null && _pending.containsKey(id);
   DateTime? get lastSyncedAt => _lastSyncedAt;
   WorkoutPlan? get latestPlan => _plans.isEmpty
       ? null
@@ -336,8 +338,11 @@ class PlanProvider extends ChangeNotifier with WidgetsBindingObserver {
 
   Future<void> deletePlan(String planId) async {
     await _change(() {
+      final plan = getPlanById(planId);
+      if (plan == null) return;
       _plans.removeWhere((p) => p.id == planId);
-      _pending[planId] = PendingPlanChange(sequence: ++_sequence);
+      _pending[planId] = PendingPlanChange(
+          sequence: ++_sequence, deleteRevision: plan.revision);
       _conflicts.remove(planId);
     });
     _queueSync();
@@ -393,7 +398,17 @@ class PlanProvider extends ChangeNotifier with WidgetsBindingObserver {
         WorkoutPlan? saved;
         try {
           if (entry.value.plan == null) {
-            await _remote.deletePlan(entry.key);
+            final revision = entry.value.deleteRevision;
+            if (revision == null) {
+              final server = await _remote.fetchPlan(entry.key);
+              if (!_current(generation)) return;
+              if (server != null) {
+                _conflicts[entry.key] = server;
+                continue;
+              }
+            } else {
+              await _remote.deletePlan(entry.key, expectedRevision: revision);
+            }
           } else {
             saved = await _remote.updatePlan(entry.value.plan!);
           }
@@ -411,9 +426,7 @@ class PlanProvider extends ChangeNotifier with WidgetsBindingObserver {
                   jsonEncode(entry.value.plan!.toApiJson())) {
             saved = server;
           } else {
-            if (_pending[entry.key]?.plan != null) {
-              _conflicts[entry.key] = server;
-            }
+            _conflicts[entry.key] = server;
             continue;
           }
         }
@@ -423,6 +436,10 @@ class PlanProvider extends ChangeNotifier with WidgetsBindingObserver {
           if (current?.sequence == entry.value.sequence) {
             _pending.remove(entry.key);
             if (saved != null) _setPlan(_calendar.forToday(saved, _clock()));
+          } else if (current != null && current.plan == null && saved != null) {
+            _pending[entry.key] = PendingPlanChange(
+                sequence: current.sequence, deleteRevision: saved.revision);
+            _needsSync = true;
           } else if (current?.plan != null && saved != null) {
             // An edit made during the request remains queued on the new revision.
             final rebased = current!.plan!.copyWith(revision: saved.revision);
@@ -501,7 +518,10 @@ class PlanProvider extends ChangeNotifier with WidgetsBindingObserver {
     await _change(() {
       if (keepLocal) {
         final local = getPlanById(id);
-        if (local != null) {
+        if (isDeletionConflict(id)) {
+          _pending[id] = PendingPlanChange(
+              sequence: ++_sequence, deleteRevision: server!.revision);
+        } else if (local != null) {
           final plan = _calendar
               .forToday(local, _clock())
               .copyWith(revision: server!.revision);

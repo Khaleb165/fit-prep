@@ -170,9 +170,11 @@ class PlansTab extends StatelessWidget {
       context: context,
       builder: (context) => AlertDialog(
         title: Text(provider.getPlanById(id)?.title ?? 'Plan changed'),
-        content: Text(server == null
-            ? 'This plan was deleted on another device. Your local copy is kept until you accept the deletion.'
-            : 'This plan changed on another device. Choose which version to keep.'),
+        content: Text(provider.isDeletionConflict(id)
+            ? 'This plan changed on another device after you deleted it. Keep the server version or confirm deletion.'
+            : server == null
+                ? 'This plan was deleted on another device. Your local copy is kept until you accept the deletion.'
+                : 'This plan changed on another device. Choose which version to keep.'),
         actions: [
           TextButton(
               onPressed: () => Navigator.pop(context),
@@ -184,7 +186,9 @@ class PlansTab extends StatelessWidget {
           if (server != null)
             TextButton(
                 onPressed: () => Navigator.pop(context, true),
-                child: const Text('Keep my changes')),
+                child: Text(provider.isDeletionConflict(id)
+                    ? 'Delete plan'
+                    : 'Keep my changes')),
         ],
       ),
     );
